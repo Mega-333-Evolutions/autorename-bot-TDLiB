@@ -87,6 +87,9 @@ class Config:
     post_bot_id: int = DEFAULT_POST_BOT_ID
     max_uploads: int = 1  # files uploaded at the same time, however many jobs run (Telegram's flood limits are per IP address)
     max_downloads: int = 2  # files downloaded at the same time, however many jobs run
+    check_uploaded: bool = True  # before it offers the upload of a manually renamed episode, ask whether it is posted already (see dbflow)
+    userbot_session: str = ""  # a Telethon string session of a normal account: looks for a file in the Database Channel and swaps it (see userbot)
+    track_report: bool = True  # after a manual rename: a report of the English audio, Japanese audio and English subtitles of the file (not for guests)
 
     @property
     def max_file_bytes(self) -> int:
@@ -148,4 +151,7 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         post_bot_id=post_bot_id,
         max_uploads=max(1, min(_get_int(env, "MAX_UPLOADS", 1), 4)),
         max_downloads=max(1, min(_get_int(env, "MAX_DOWNLOADS", 2), 4)),
+        check_uploaded=_get_bool(env, "CHECK_UPLOADED", True),
+        userbot_session=_env_any(env, "USERBOT_SESSION"),
+        track_report=_get_bool(env, "TRACK_REPORT", True),
     )

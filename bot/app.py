@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import datacenter, errorlog, media, mediainfo, panels, richtext, speed, sysinfo, transfer
@@ -111,6 +112,8 @@ NOTES_AGE = 12 * 3600  # seconds a text message is kept
 OUTCOMES_KEEP = 3000  # how many ended files are remembered per user for the report on a batch (the oldest go first)
 TRACKS_PROBE_BYTES = 12 * 1024 * 1024
 TRACKS_FULL_LIMIT = 700 * 1024 * 1024
+REPORT_WAIT = 300.0  # seconds the track report after a manual rename may take; then the offer comes without it
+REPORT_EXTS = PROBE_EXTS - media.AUDIO_TAG_EXTS - {".wav", ".aac", ".wma"}  # the files that get a track report: videos, not sound files
 SHARE_PREFIX = "fmt_"  # /start fmt_<token> opens a shared format: it is the link on the card the Share format button makes
 SHARE_QUERY = re.compile(r"share_(\d{1,9})")  # what that button types into the chosen chat: share_<format id>
 SHARE_TOKEN = re.compile(r"[A-Za-z0-9_-]{1,32}")
@@ -252,8 +255,8 @@ class App:
         self.renamer.on_result = self._note_result
         # uploading a manually renamed episode to the Database Channel (and having it published) needs both chats
         self.dbflow: Optional[DbFlow] = DbFlow(client, cfg) if cfg.upload_enabled else None
-        if self.dbflow is not None:
-            self.renamer.on_delivered = self._offer_upload
+        if self.dbflow is not None or cfg.track_report:
+            self.renamer.on_delivered = self._after_manual
         self._warned: Set[int] = set()
         self._username: Optional[str] = None  # the bot's own @username, for the links on shared-format cards
         self._inline_on = False  # is inline mode on for the bot?  See _check_inline
@@ -318,6 +321,61 @@ class App:
         """The offer to upload a manually renamed file to the Database Channel (``DbFlow.offer``): guest admins are never asked."""
         if self.dbflow is not None and not self.is_guest(job.user_id):
             await self.dbflow.offer(job, target, sent)
+
+    async def _after_manual(self, job: Any, target: int, sent: Any) -> None:
+        """What follows a manually renamed file: a report on its tracks (not for guest admins), and after it the offer for the Database Channel.
+        The report runs on its own, so the worker is free for the next file while the tracks are read."""
+        if self.cfg.track_report and not self.is_guest(job.user_id) and split_ext(job.new_name)[1].lower() in REPORT_EXTS:
+            self._spawn(self._report_then_offer(job, target, sent))
+        else:
+            await self._offer_upload(job, target, sent)
+
+    async def _report_then_offer(self, job: Any, target: int, sent: Any) -> None:
+        try:
+            await self._report_tracks(job, target, sent)
+        except Exception:  # noqa: BLE001 - the report is a courtesy: the offer comes whatever happens to it
+            log.exception("could not report the tracks of %s", job.new_name)
+        try:
+            await self._offer_upload(job, target, sent)
+        except Exception:  # noqa: BLE001
+            log.exception("could not offer the upload to the Database Channel")
+
+    async def _report_tracks(self, job: Any, target: int, sent: Any) -> None:
+        """Say whether the episode that was just sent has English audio, Japanese audio and English subtitles.  The tracks are read from the file
+        as it is in its chat: from its first part, or from the whole file when that gives nothing (an index at the end of an mp4).  A file
+        whose tracks cannot be read is told so; it never gets a "No" for what is only unknown."""
+        sent_id = getattr(sent, "id", None)
+        if not isinstance(sent_id, int):
+            return
+        reply_to = sent_id if target == job.chat_id else job.msg_id
+        status: List[Any] = []
+
+        async def read(path: Path) -> Optional[Tuple[bool, bool, bool]]:
+            try:
+                info = await media.probe(path)
+            except media.MediaError:
+                return None
+            return media.track_flags(info) if info.streams else None
+
+        async def whole() -> None:
+            status.append(await self.client.send_message(
+                job.chat_id, "🎧 Reading the tracks (this one needs the whole file)…", parse_mode="html", link_preview=False, reply_to=reply_to
+            ))
+
+        flags: Optional[Tuple[bool, bool, bool]] = None
+        try:
+            where = SimpleNamespace(chat_id=job.chat_id, id=job.msg_id)  # names the temporary folder
+            flags = await asyncio.wait_for(self._with_file_start(where, sent, "report", read, whole), REPORT_WAIT)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not read the tracks of %s: %s: %s", job.new_name, type(exc).__name__, exc)
+        text = panels.track_report_text(job.new_name, flags)
+        if status:
+            try:
+                await self.client.edit_message(status[0], text, parse_mode="html")
+                return
+            except Exception as exc:  # noqa: BLE001 - say it in a new message instead
+                log.warning("could not edit the track report: %s", exc)
+        await self.client.send_message(job.chat_id, text, parse_mode="html", link_preview=False, reply_to=reply_to)
 
     async def shutdown(self) -> None:
         for task in list(self._tasks):

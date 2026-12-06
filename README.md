@@ -26,7 +26,8 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 | File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension never changes |
 | Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself) |
 | Metadata and tracks | **Default metadata** (`/metadata` panel): titles to write into the files, and **Keep Audio / Keep Subtitle**, which keeps only the listed tracks, in your order (stream copy, nothing is re-encoded). A format copies it with one tap: **Apply default metadata** |
-| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*) |
+| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel is swapped in place (see *The userbot*) |
+| Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles"), see *Track report* |
 | Episode order | `/sequence` → send files in any order → `/sort`: they come back in episode order (season, then episode, then quality), with the **missing** and **repeated** episodes listed. After a batch of renames the bot also offers to do this by itself (**Yes / No / Send more**), and puts the text messages you sent among the files back in their places if you want |
 | Inspect | `/check` (what the bot reads from a name and caption), `/tracks`, `/mediainfo` (everything MediaInfo can read, on a **Telegraph page**), `/dc` (the data center a file is stored on) |
 | Pictures | `/ethumb` (the thumbnail of a file or video), `/size` (the dimensions of a picture) and `/resize 720 1080` (the picture at exactly that size): reply to the picture |
@@ -57,7 +58,7 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 
 All settings (see `.env.example`): `ADMIN_IDS`, `LOG_CHANNEL`, `MAX_CONCURRENT_JOBS` (1), `MAX_UPLOADS` (1), `MAX_DOWNLOADS` (2), `MAX_FILE_MB` (2000),
 `PROGRESS_INTERVAL` (4), `BOT_DC` (the bot's data center, if you know it), `TDLIB_DIR` (where TDLib keeps its files, `/tmp/tdlib`), `TDLIB_LOG_LEVEL` (1),
-`STREAM_RENAME` (0, experimental) and, for the Database Channel, `DB_CHANNEL`, `COMMUNICATION_CHAT` and `CHANNEL_POST_BOT_ID` (8950016484).
+`STREAM_RENAME` (0, experimental) and, for the Database Channel, `DB_CHANNEL`, `COMMUNICATION_CHAT` and `CHANNEL_POST_BOT_ID` (8950016484), `CHECK_UPLOADED` (on), `USERBOT_SESSION` (empty = no userbot) and `TRACK_REPORT` (on).
 The old `START_IMAGE` setting is gone: use `/smedia`. `SESSION_STRING`, `TRANSFER_CONNECTIONS` and `FAST_TRANSFER` belonged to the Telethon
 version and do nothing now (the log says so when one of them is still set).
 
@@ -240,6 +241,91 @@ is **only uploaded**: no notice is written, nothing is published. Auto renames a
 Notes: the owner and the admins all get the offer; guest admins (`/addgadmin`) never do, and have no Channel option. A restart while a Processing message is waiting leaves it as it was (the post, if the
 channel post bot publishes it, still appears). Two episodes can be in flight at once: every notice has its own `Ref`.
 
+#### Is it posted already? (the check)
+
+For a manual format **with a Channel**, the upload question is preceded by a check. The bot cannot read a channel's posts, so the **channel post bot**
+does it; meanwhile the message says *🔍 Checking whether this episode is already uploaded…*. The bot writes this in the communication chat:
+
+```
+Check if the episode is already uploaded
+Channel: -1001234567890
+Title: Black Clover
+Season: 2
+Episode: 22
+File: [S02E22] Black Clover [1080p].mkv
+Ref: a1b2c3
+```
+
+`Title`, `Season` and `Episode` are read from the **renamed** file name (no season in the name means season 1). The channel post bot answers *message
+received*, reads the channel and answers **Episode check finished** with `Found: yes` (and the post: `Message`, `Post` link, `Banner`, `Button`) or
+`Found: no`. It gets the season **only from the banner posts** (`🎬Title : Black Clover Season 2`): the episode posts under a banner belong to that
+season, titles are matched loosely, and season 2 episode 22 never matches season 3 episode 22.
+
+* **Not posted** - or the check could not be made, or nobody answered (20 seconds for *received*, 150 for the result): the usual *Upload this
+  episode…* question, with a line that says why when there is a reason.
+* **Posted**: *♻️ This episode is already uploaded in the channel* (the post, its button and the banner it stands under) with
+  **[✅ Yes, replace it] [❌ No]**. **No** works exactly like **No** on the upload question (it asks about the Share URL only).
+  **Yes** uploads the episode to the Database Channel with the **default caption** (the file name in bold, not the format's caption) and writes
+  this in the communication chat; the channel post bot puts the link of the new copy on that post's button and changes nothing else in the post:
+
+  ```
+  Replace the link of the published post
+  Channel: -1001234567890
+  Message: 57
+  Episode: 22
+  File: [S02E22] Black Clover [1080p].mkv
+  Post: 4821
+  Ref: d4e5f6
+  ```
+
+  It answers *Post updated successfully* or *Replacement failed*, and the message shows which. **🔁 Try again** repeats it.
+
+Guest admins are never asked. `CHECK_UPLOADED=off` switches the check off (the upload question then comes at once, as it did before); it is on by default.
+The channel post bot has to be a version that knows the check (its README, *Check if the episode is already uploaded*); an older one never answers and the
+upload question comes after the wait above.
+
+#### The userbot: a second check and a second way to replace
+
+Set `USERBOT_SESSION` (a Telethon string session of a normal Telegram account) and a post that has the episode gets a **second check**: the userbot looks
+in the Database Channel for a file with **exactly the same file name** as the episode you just renamed (a bot is not allowed to search a channel).
+
+| Posted in the channel? (first check) | Same file name in the Database Channel? (second check) | **Yes** does |
+|---|---|---|
+| yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post and the channel post bot are not touched |
+| yes | no (no such file, no userbot, or the userbot could not look: the message says why) | **Replace the link**, as above: upload as a new post, the channel post bot swaps the link of the button |
+| no | (not made) | the usual *Upload this episode…* question |
+
+The message of the swap says which file is replaced (with a link to it), shows the steps (*sending the file to the userbot's chat*, *the userbot is replacing the file*)
+and ends with *Replaced in the Database Channel*; if it fails it says why and offers **🔁 Try again** and **📎 Replace the link instead**.
+
+**Set-up of the userbot**
+
+1. Make a session string with the **channel post bot's session generator** (it prints `USERBOT_SESSION=…`). Use **a separate string for this bot**:
+   Telegram revokes a session that two programs use at the same time (the log and the message then say `AUTH_KEY_DUPLICATED` / *revoked*). Running the
+   generator again with the same account makes another string.
+2. Put it in the environment as `USERBOT_SESSION`. Nothing here makes a session; Telethon is in `requirements.txt` and is only imported when this is set.
+3. The account has to be an **admin of the Database Channel with the "Edit messages of others" right** (the creator has it) and has to have **started
+   this bot once** (`/start`): the bot cannot write to an account that never did, and the swap goes through that chat.
+
+Notes: the second check relies on Telegram's search by file name in the channel and takes the **newest** file with that exact name. A user account cannot set
+inline buttons, so after a swap Telegram may take the file store's **🔁 Share URL** button off that message; the link still works and the result message says so
+when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way.
+
+#### Track report
+
+After you rename an episode **manually**, the bot sends a small report of the renamed file, right after the file and **before** the check / upload question:
+
+> 🎧 **Track report** (the file name)
+> English Audio: ✅Yes
+> Japanese Audio: ❌No
+> English Subtitles: ✅Yes
+
+A track is in a language by its **language tag** (or, when it has none, by the language named in its title, like `English [Dub]`). **English Subtitles is Yes only for
+a subtitle track that is English** - a file with Spanish or French subtitles, or subtitles that name no language, answers **No**, not Yes. The tracks are
+read from the file as Telegram holds it: its first 12 MB, or the whole file (up to 700 MB) when the track list is at the end, as in some mp4 files (the
+message then says *this one needs the whole file*). A file that cannot be read gets *I couldn't read the tracks of this file* instead of a wrong **No**.
+Only videos get the report, guest admins never do, and an auto rename does not either. `TRACK_REPORT=off` switches it off (on by default).
+
 #### Default metadata
 
 What you set in `/metadata` (the six titles, **Keep Audio / Keep Subtitle** and the On/Off switch) is your **default metadata**. Its
@@ -341,7 +427,10 @@ own. This bot does the first three by itself:
   several files show progress in the same chat each message is edited less often (three running: about every 7.5 s).
 * **Waiting when Telegram asks.** When Telegram says "too many requests", nothing new starts until that is over, and the files that were moving wait it
   out and go on. A flood that a transfer met also lowers the transfers at once (down to one) for a while; they come back one step after each quiet minute.
-  `/status` shows the limits, how many places are taken, and whether the bot is holding back (🌊 *Telegram's limits*).
+  `/status` shows the limits, how many places are taken, and whether the bot is holding back (🌊 *Telegram's limits*). A limit that a flood has
+  lowered says what it normally is (`1/1 downloads (normally 2)`), and the count of flood waits names what met them most often (a progress edit,
+  a file that could not be sent, a download that stopped short). That count is every "too many requests" the bot was answered, retries included, not
+  the number of separate floods.
 * **Patient downloads.** A download that stops short (TDLib has one answer for that: `File download has failed or was canceled`) is started again
   after 5, 15, 30 and then 60 seconds, from what had arrived. It is given up only after 8 stops in a row without a single new byte.
 * **Tried again when Telegram was busy.** A file that failed only because Telegram was busy goes back in the queue and is tried again after 1 minute,
@@ -471,6 +560,7 @@ can. If Telegram stops accepting the saved file, the copy is uploaded again by i
 | `Naruto Shippuden S02E14 720p HEVC.mp4` | `[S02E14] Naruto Shippuden [720p].mp4` |
 | `Oppenheimer.2023.1080p.BluRay.x265.mkv` | `Oppenheimer [1080p].mkv` |
 | `1147 - One Piece [Dual] 720p @Anime_X_Universe.mkv` | `[S01E1147] One Piece [720p].mkv` |
+| `[S1-08] Dragon Ball Super Beerus [1080p].mkv` | `[S01E08] Dragon Ball Super Beerus [1080p].mkv` |
 
 If only an episode number is found the season defaults to `01`.
 
@@ -493,9 +583,10 @@ A number that already has that many digits (or more) is left exactly as it is, s
 The result does not depend on how the file wrote the number (`E4`, `E04` and `E004` are the same episode). They work in templates and in
 captions. With no episode found they are empty, so a `[bracket]` group holding one disappears, like `{episode}`.
 
-**Episode layouts that are recognised:** `S01E05`, `1x05`, `E05`, `Ep 05`, `Episode 05`, ` - 05`, an episode written first
+**Episode layouts that are recognised:** `S01E05`, `S-02 E-08`, `S1-08` (also `[S1-8]`), `1x05`, `E05`, `Ep 05`, `Episode 05`, ` - 05`, an episode written first
 (`1147 - Title`, `5 - Title`), a bracketed one (`Title [1147]`) and a bare 3-4 digit number (`Title 1147 720p`).
-Years (`2023`), resolutions (`1080`) and numbers that belong to a title (`3-gatsu`, `86-Eighty Six`, `Blade Runner 2049`) are left alone.
+Years (`2023`), resolutions (`1080`) and numbers that belong to a title (`3-gatsu`, `86-Eighty Six`, `Blade Runner 2049`) are left alone, and so are
+a range of seasons (`S1-3`) and the numbers after a season that are not an episode (`S1-1080p`, `S01-5.1`): `S1-08` needs two digits, unless it is in brackets.
 A bare 1-2 digit number (`Title 05 720p`) is not treated as an episode, because it is too often part of the title.
 
 If your template uses `{episode}` (or `{1episode}` … `{3episode}`), `{season}`, `{quality}`, `{year}` or `{codec}` and the bot cannot find it, the **Queued** and **Done**
@@ -549,6 +640,10 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | Caption rejected | The caption was too long once the variables were filled in, or Telegram refused its formatting; the file is sent without caption and a warning is shown |
 | `/rename` never offers the upload | Both `DB_CHANNEL` and `COMMUNICATION_CHAT` must be set (the log says `uploading to the Database Channel is off` and which one is missing). Only files renamed with a **manual** format are offered |
 | The format has no **Channel** button | The option is for manual formats and appears only when both `DB_CHANNEL` and `COMMUNICATION_CHAT` are set |
+| *Checking whether this episode is already uploaded…* never turns into a question, or says *the channel post bot did not answer* | The channel post bot has to be the version with the check, running and in the communication chat; `CHECK_UPLOADED=off` skips the check. After the wait (20 s, 150 s) the usual upload question comes by itself |
+| The check says *not uploaded* but the episode is in the channel | The channel post bot decides it from the banner posts (`🎬Title : … Season N`) and the episode number in the post's text or button. Check that the title in the renamed file matches the banner's title and that the season is the one in the banner; see the channel post bot's README |
+| *The userbot could not look for this file…* or *The file was not replaced* | The message names the reason. Usual ones: `USERBOT_SESSION` is not a complete session string (make a new one); the account is not in the Database Channel or lacks **Edit messages of others**; the account never started this bot (`/start`); the same session is used by another program (`AUTH_KEY_DUPLICATED`: make a separate string for this bot) |
+| No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. Reading starts after the episode is sent, so it can take a moment on a big mp4 |
 | *The upload to the Database Channel failed* | The bot must be an admin of the Database Channel and allowed to post there; the message shows Telegram's reason. **Try again** repeats it |
 | *The channel post bot is down or not responding* | Is it running and in the communication chat? In @BotFather turn on **Bot-to-Bot Communication Mode** for both bots, and check `CHANNEL_POST_BOT_ID`. The episode is already in the Database Channel |
 | `/mediainfo` sends a `.txt` file | Telegraph could not be reached or refused the page; the message says why. The file has the same report |

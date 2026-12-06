@@ -59,6 +59,7 @@ async def test_a_flood_wait_met_by_a_request_is_told_to_the_flood_control_and_wa
     await tg.delete_messages(5, [10])
     assert len(td.calls("deleteMessages")) == 2 and flood.hits == 1 and line.waited() == [3.5]
     assert (flood.uploads.size, flood.downloads.size) == (1, 2)  # a short one is the chat's limit, not the connection's
+    assert flood.kinds == {"deleteMessages": 1}  # and /status can say which request met it
 
 
 async def test_a_request_also_waits_for_a_flood_that_is_longer_than_its_own(td, tg, flood, line):
@@ -164,14 +165,14 @@ async def test_a_file_that_meets_a_flood_wait_on_its_way_out_lowers_the_limits_e
     td.fail_sends = [{"code": 400, "message": "Too Many Requests: retry after 3"}]
     sent = await tg.send_file(5, source, attributes=[E.DocumentAttributeFilename("n.bin")], cancel=asyncio.Event())
     assert sent.id and line.waited() == [3.5] and flood.hits == 1
-    assert flood.downloads.size == 1
+    assert flood.downloads.size == 1 and flood.kinds == {"send failed": 1}
 
 
 async def test_a_text_that_meets_a_short_flood_wait_leaves_the_limits_alone(td, tg, flood, line):
     td.fail_sends = [{"code": 400, "message": "Too Many Requests: retry after 3"}]
     sent = await tg.send_message(5, "x")
     assert sent.id and line.waited() == [3.5] and flood.hits == 1
-    assert (flood.uploads.size, flood.downloads.size) == (1, 2)
+    assert (flood.uploads.size, flood.downloads.size) == (1, 2) and flood.kinds == {"send failed": 1}
 
 
 async def test_a_text_that_meets_a_long_flood_wait_lowers_them(td, tg, flood, line):
@@ -208,6 +209,7 @@ async def test_a_download_that_stops_short_is_a_flood_to_the_flood_control_and_w
     # the first pause is as long as the flood is (8 s and a little), then the pauses of a download that gets nowhere
     assert line.waited() == [8.5, 15.0, 30.0] and flood.hits == 3
     assert flood.downloads.size == 1  # and fewer downloads run at once from then on
+    assert flood.kinds == {"download stopped": 3}
 
 
 async def test_a_download_that_stops_short_waits_for_a_flood_that_is_longer_than_its_pause(td, tg, tmp_path, flood, line):

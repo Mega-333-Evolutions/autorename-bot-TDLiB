@@ -282,6 +282,16 @@ def resolve_tokens(streams: Sequence[Stream], tokens: Sequence[str]) -> List[Str
     return chosen
 
 
+def track_flags(info: MediaInfo) -> Tuple[bool, bool, bool]:
+    """``(English audio, Japanese audio, English subtitles)``: does the file have them?  A track is in a language by its language tag, or -
+    when it has none - by the name in its title ("English [Dub]").  Subtitles in other languages do not make English ones."""
+    return (
+        any(_matches_language(s, "english") for s in info.audio),
+        any(_matches_language(s, "japanese") for s in info.audio),
+        any(_matches_language(s, "english") for s in info.subtitles),
+    )
+
+
 def lang_label(stream: Stream, position: int) -> str:
     canon = canonical_lang(stream.lang)
     if canon:

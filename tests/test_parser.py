@@ -41,6 +41,23 @@ from bot.parser import (
         ("Show S02.E08.mkv", "Show", "02", "08", "", ""),
         ("S-02 E-08 Black Clover.mkv", "Black Clover", "02", "08", "", ""),
         ("Show E-05 [720p].mkv", "Show", "01", "05", "720p", ""),
+        # the season, a dash and the episode, with no E in between
+        ("[S1-08] Dragon Ball Super Beerus [1080p].mkv", "Dragon Ball Super Beerus", "01", "08", "1080p", ""),
+        ("[S1-08] Dragon Ball Super: Beerus [1080p] [Hindi].mkv", "Dragon Ball Super: Beerus", "01", "08", "1080p", ""),
+        ("Dragon.Ball.Super.S1-08.1080p.mkv", "Dragon Ball Super", "01", "08", "1080p", ""),
+        ("Show S02-12 [720p].mkv", "Show", "02", "12", "720p", ""),
+        ("Show S2 – 07 [720p].mkv", "Show", "02", "07", "720p", ""),
+        ("Gintama S1-265 [720p].mkv", "Gintama", "01", "265", "720p", ""),
+        ("[S3-100] Title [720p].mkv", "Title", "03", "100", "720p", ""),
+        ("[S1-08v2] Title [720p].mkv", "Title", "01", "08", "720p", ""),
+        ("Title S1-08v2 720p.mkv", "Title", "01", "08", "720p", ""),
+        ("One Piece S1-1147 [720p].mkv", "One Piece", "01", "1147", "720p", ""),
+        ("Show S2 — 07 [720p].mkv", "Show", "02", "07", "720p", ""),
+        ("[S1-8v2] Title [720p].mkv", "Title", "01", "08", "720p", ""),
+        ("[S12-8] Title [720p].mkv", "Title", "12", "08", "720p", ""),
+        ("S1-08 Title.mkv", "Title", "01", "08", "", ""),
+        ("[S1-8] Title [720p].mkv", "Title", "01", "08", "720p", ""),
+        ("Title (S2-5) 720p.mkv", "Title", "02", "05", "720p", ""),
     ],
 )
 def test_parse_info(name, title, season, episode, quality, year):
@@ -48,6 +65,40 @@ def test_parse_info(name, title, season, episode, quality, year):
     assert (info.title, info.season, info.episode, info.quality, info.year) == (
         title, season, episode, quality, year
     )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Show S1-3 Complete 1080p.mkv",  # seasons 1 to 3
+        "Show S01-S03 1080p.mkv",
+        "Show S1-1080p.mkv",  # a picture, not an episode
+        "Show S01-10bit 720p.mkv",
+        "Show S01-5.1 720p.mkv",  # an audio layout
+        "Show DS4-12 720p.mkv",  # the S has to start a word
+        "Show [S1-1080p].mkv",
+    ],
+)
+def test_a_season_with_a_dash_and_a_number_that_is_not_an_episode(name):
+    assert parse_info(name).episode == ""
+
+
+def test_a_season_dash_episode_is_the_same_as_the_longer_ways_to_write_it():
+    for name in ("[S1-08] Title [720p].mkv", "[S01E08] Title [720p].mkv", "Title S1 - 08 [720p].mkv", "Title - 08 [720p].mkv"):
+        info = parse_info(name)
+        assert (info.title, info.season, info.episode, info.quality) == ("Title", "01", "08", "720p"), name
+
+
+def test_the_renamed_file_of_a_season_dash_episode_gets_its_episode():
+    name, _info = compute_new_name(
+        template=DEFAULT_TEMPLATE, mode="filename", original_ext=".mkv",
+        original_name="[S1-08] Dragon Ball Super: Beerus [1080p] [Hindi].mkv",
+    )
+    assert name == "[S01E08] Dragon Ball Super Beerus [1080p].mkv"
+    name, _info = compute_new_name(
+        template="One Piece - E{episode}", mode="filename", original_ext=".mkv", original_name="[S1-08] Dragon Ball Super Beerus [1080p].mkv",
+    )
+    assert name == "One Piece - E08.mkv"
 
 
 def test_an_audio_codec_label_with_dashes_is_not_an_episode():

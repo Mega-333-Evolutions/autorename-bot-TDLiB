@@ -160,7 +160,7 @@ class Client:
             error = errors.from_td(answer.get("code") or 0, answer.get("message") or "", request.get("@type"))
             if isinstance(error, errors.FloodWaitError):
                 if self.flood is not None:
-                    self.flood.hit(error.seconds)
+                    self.flood.hit(error.seconds, kind=str(request.get("@type") or "request"))
                 if patient and error.seconds <= self.flood_sleep_threshold and attempt < 3:
                     log.info("flood wait of %ss on %s", error.seconds, request.get("@type"))
                     await asyncio.sleep(max(error.seconds + 0.5, self.flood.cooling_left() if self.flood is not None else 0.0))
@@ -287,8 +287,11 @@ class Client:
                 self._watchers.pop(file_id, None)
 
     async def _send(self, chat: Any, content: Dict[str, Any], *, reply_to: Any = None, buttons: Any = None,
-                    progress: Optional[Callable[[int, int], None]] = None, cancel: Optional[asyncio.Event] = None) -> Message:
+                    progress: Optional[Callable[[int, int], None]] = None, cancel: Optional[asyncio.Event] = None,
+                    silent: bool = False) -> Message:
         request: Dict[str, Any] = {"@type": "sendMessage", "chat_id": self._chat_id(chat), "input_message_content": content}
+        if silent:  # no sound, no notification on the other side
+            request["options"] = {"@type": "messageSendOptions", "disable_notification": True}
         if reply_to:
             request["reply_to"] = {"@type": "inputMessageReplyToMessage", "message_id": to_td_message_id(self._msg_id(reply_to))}
         keyboard = markup(buttons)
@@ -306,7 +309,7 @@ class Client:
                 if exc.seconds > self.flood_sleep_threshold or waited + pause > FLOOD_PATIENCE:
                     raise
                 if self.flood is not None:  # everything else that is about to start waits for the flood too
-                    self.flood.hit(exc.seconds, transfer=content.get("@type") != "inputMessageText")
+                    self.flood.hit(exc.seconds, transfer=content.get("@type") != "inputMessageText", kind="send failed")
                     pause = max(pause, self.flood.cooling_left())
                 log.info("flood wait of %ss while sending: sending again (%ss waited so far)", exc.seconds, waited)
                 waited += pause
@@ -418,18 +421,19 @@ class Client:
     async def send_file(self, entity: Any, file: Any, *, caption: Optional[str] = None, buttons: Any = None, parse_mode: Any = "client",
                         force_document: bool = False, attributes: Optional[Sequence[Any]] = None, mime_type: Optional[str] = None,
                         thumb: Optional[bytes] = None, reply_to: Any = None, formatting_entities: Optional[Iterable[E.MessageEntity]] = None,
-                        progress: Optional[Callable[[int, int], None]] = None, cancel: Optional[asyncio.Event] = None, **_: Any) -> Message:
+                        progress: Optional[Callable[[int, int], None]] = None, cancel: Optional[asyncio.Event] = None,
+                        silent: bool = False, **_: Any) -> Message:
         """Send a file: a path, bytes or a file object, a message whose file is sent again (copied), or a persistent file id.
 
         ``attributes`` (``DocumentAttributeFilename`` / ``Video`` / ``Audio``) name the file and tell what it is.  ``progress(done, total)``
-        hears of the upload and ``cancel`` (an ``asyncio.Event``) stops it.
+        hears of the upload and ``cancel`` (an ``asyncio.Event``) stops it.  ``silent`` sends it without a notification.
         """
         cap = self.formatted(caption or "", parse_mode, formatting_entities)
         attributes = list(attributes or [])
         if isinstance(file, Message):  # the same file again, with this caption: a copy, nothing is downloaded
             content = {"@type": "inputMessageForwarded", "from_chat_id": file.chat_id, "message_id": file.td_id, "in_game_share": False,
                        "copy_options": {"@type": "messageCopyOptions", "send_copy": True, "replace_caption": True, "new_caption": cap}}
-            return await self._send(entity, content, reply_to=reply_to, buttons=buttons)
+            return await self._send(entity, content, reply_to=reply_to, buttons=buttons, silent=silent)
         input_file, name, temp = self._stage(file)
         try:
             want = next((a.file_name for a in attributes if isinstance(a, E.DocumentAttributeFilename) and a.file_name), "")
@@ -443,7 +447,7 @@ class Client:
                 thumb=self._thumbnail(thumb, folder / "t") if thumb else None,
                 remote_type=file_type_of_id(input_file.get("id", "")) if input_file["@type"] == "inputFileRemote" else None,
             )
-            return await self._send(entity, content, reply_to=reply_to, buttons=buttons, progress=progress, cancel=cancel)
+            return await self._send(entity, content, reply_to=reply_to, buttons=buttons, progress=progress, cancel=cancel, silent=silent)
         finally:
             if temp is not None:
                 shutil.rmtree(temp, ignore_errors=True)
@@ -617,7 +621,7 @@ class Client:
                     raise
                 delay = DOWNLOAD_RETRY_DELAYS[min(max(stalls - 1, 0), len(DOWNLOAD_RETRY_DELAYS) - 1)]
                 if self.flood is not None:  # that is what Telegram's flood looks like from here: nothing new starts until it is over
-                    self.flood.hit(DOWNLOAD_STOP_FLOOD, transfer=True)
+                    self.flood.hit(DOWNLOAD_STOP_FLOOD, transfer=True, kind="download stopped")
                     delay = max(delay, self.flood.cooling_left())
                 log.warning("download of file %s stopped short (%s of %s bytes had arrived): trying again in %.0fs",
                             file_id, have, td_file.get("size") or td_file.get("expected_size"), delay)

@@ -25,6 +25,23 @@ Deleting what was published: the message that says "Post published successfully"
 7. Only when that answer is "deleted" is the episode's copy in the Database Channel deleted here.  Any other outcome leaves
    everything as it was and offers "Try again" - asking again is harmless, a post that is already gone counts as deleted.
 
+Is the episode posted already?  For a format with a Channel, ``DbFlow.offer`` first asks the channel post bot ("Check if the episode is
+already uploaded" in the communication chat: the channel, the title, the season and the episode of the file) while its message says
+"Checking…".  The channel post bot looks for the episode in that channel and answers "Episode check finished" with ``Found: yes`` and
+the post that has it, or ``Found: no``.
+8. Found: "This episode is already uploaded in the channel - replace it?"  No asks the same "get the Share URL?" question the No of
+   the upload offer asks.  Yes copies the episode into the Database Channel with the default caption (its name in bold), writes
+   "Replace the link of the published post" (the channel, the post that has the episode, the copy) in the communication chat, and the
+   channel post bot puts the link of the copy on that post's button and answers "post updated successfully" or "replacement failed".
+9. Not found, or the check failed or got no answer: the offer above, as it always was (with a line that says why, when there is a reason).
+10. When a post has the episode and a userbot is set up (USERBOT_SESSION, see ``userbot``), a second check follows: is there a file with the very
+    same name in the Database Channel?  (A bot cannot search a channel; the userbot can.)  Both checks true: the question is the same, but Yes
+    swaps the file of that message for this episode: the file goes to the chat of the userbot account with this bot and the userbot edits the
+    message in place (default caption).  The message keeps its id, so the link on the post stays valid and the channel post bot is told nothing.
+    Only the first check true (no such file, no userbot, or the userbot could not look): Yes works as in 8.  The first check false: the second
+    is not made and the usual upload offer comes.
+Guest admins are never asked anything (see ``App._offer_upload``).
+
 Nothing about a running upload or deletion is stored: the buttons carry what is needed, and a restart in the middle just leaves
 the Processing message as it was.
 """
@@ -40,26 +57,37 @@ from urllib.parse import unquote
 
 from . import panels
 from .config import Config
-from .parser import parse_info, split_ext
+from .db import DEFAULT_CAPTION
+from .errors import UserbotError
+from .parser import parse_info, render_caption, split_ext
 from .tg import errors
 from .utils import clip, esc
 
 log = logging.getLogger(__name__)
 
 PREFIX = "dbu"  # callback data: dbu:y:<chat>:<message>:<channel or 0> (Yes), dbu:n (No);
-#                 dbu:d:<copy>:<channel>:<post> (🗑 Delete post), dbu:dy:<copy>:<channel>:<post>:<that message> (Yes), dbu:dn (No)
+#                 dbu:d:<copy>:<channel>:<post> (🗑 Delete post), dbu:dy:<copy>:<channel>:<post>:<that message> (Yes), dbu:dn (No);
+#                 dbu:r:<chat>:<message>:<channel>:<post> (Yes, replace the post that has the episode), dbu:rr:<copy>:<channel>:<post> (Try again);
+#                 dbu:m:<chat>:<message>:<file of the Database Channel>[:<channel>:<post>] (Yes, swap that file for the episode, with the userbot)
 ACK_WAIT = 60.0  # seconds the channel post bot has to say "message received" before it counts as down
 RESULT_WAIT = 900.0  # ... and then to say whether the post was published (it waits at least 10 s for the Share URL button)
 DELETE_WAIT = 300.0  # ... or whether the post was deleted (it may be busy making another post first)
+CHECK_ACK_WAIT = 20.0  # seconds it has to say "message received" to the check (it only reads: it answers at once when it is up)
+CHECK_WAIT = 150.0  # ... and then to say what it found (it reads the channel for 80 seconds at the most)
+USERBOT_WAIT = 45.0  # seconds the userbot has to look for a file with the same name in the Database Channel (it logs in first, the first time)
+SWAP_WAIT = 180.0  # ... and to swap the file of a message for the episode (the file goes to its chat first)
 NOTICE_HEAD = "File uploaded to the Database Channel"
 DELETE_HEAD = "Delete the published post"
+CHECK_HEAD = "Check if the episode is already uploaded"
+REPLACE_HEAD = "Replace the link of the published post"
 LINK_WAIT = 15.0
 CALLBACK_MAX = 64  # bytes of callback data Telegram accepts
 
 _SHARE_SHEET = re.compile(r"(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/share(?:/url)?\?(.*)$")
-_FAILED = re.compile(r"(?i)(?:publication|deletion|share\s+url)\s+failed\s*[:\-–]?[ \t]*(.*)")
-_SUCCESS = re.compile(r"(?i)post\s+(?:published|deleted)\s+successfully|share\s+url\s+ready")
+_FAILED = re.compile(r"(?i)(?:publication|deletion|share\s+url|check|replacement)\s+failed\s*[:\-–]?[ \t]*(.*)")
+_SUCCESS = re.compile(r"(?i)post\s+(?:published|deleted|updated)\s+successfully|share\s+url\s+ready|episode\s+check\s+finished")
 _RECEIVED = re.compile(r"(?i)message\s+received")
+_CHECKED = re.compile(r"(?i)episode\s+check\s+finished")
 
 
 def episode_of(file_name: str) -> str:
@@ -125,6 +153,83 @@ def link_notice_text(*, post_id: int, ref: str) -> str:
     return "\n".join(["Get the share URL", f"Post: {post_id}", f"Ref: {ref}"])
 
 
+def check_notice_text(*, channel: int, title: str, season: int, episode: str, file: str, ref: str) -> str:
+    """Asks the channel post bot whether an episode is posted in a channel already (it reads the channel; nothing is changed)."""
+    return "\n".join(
+        [CHECK_HEAD, f"Channel: {channel}", f"Title: {title}", f"Season: {season}", f"Episode: {episode}", f"File: {file}", f"Ref: {ref}"]
+    )
+
+
+def replace_notice_text(*, channel: int, message: int, episode: str, file: str, post_id: int, ref: str) -> str:
+    """Has the channel post bot put the link of a file of the Database Channel (``post_id``) on the button of an episode that is posted
+    already (``message``, a post of ``channel``)."""
+    return "\n".join(
+        [REPLACE_HEAD, f"Channel: {channel}", f"Message: {message}", f"Episode: {episode}", f"File: {file}", f"Post: {post_id}", f"Ref: {ref}"]
+    )
+
+
+@dataclass(frozen=True)
+class Ask:
+    """What the channel post bot is asked about a renamed file: where, and which season and episode of which title."""
+
+    channel: int
+    title: str
+    season: int
+    episode: str
+
+
+def ask_about(name: str, channel: Optional[int]) -> Optional[Ask]:
+    """The question about a renamed file for the channel post bot; ``None`` when there is nothing to ask: no Channel, no title or no
+    episode number in the file name.  A file that names no season is of season 1."""
+    if not channel:
+        return None
+    info = parse_info(split_ext(name or "")[0])
+    title = " ".join(info.title.split())
+    if not title or not info.episode:
+        return None
+    season = int(info.season) if re.fullmatch(r"[0-9]{1,3}", info.season or "") else 1
+    return Ask(channel=channel, title=title, season=season, episode=info.episode)
+
+
+@dataclass(frozen=True)
+class Found:
+    """The post that has an episode, as the channel post bot reported it."""
+
+    post: int  # its message id in the channel
+    link: str = ""  # ... as a link
+    banner: str = ""  # the banner (title and season) it stands under
+    button: str = ""  # the name of the button that has the link of the episode
+
+
+def read_check(reply: str) -> Tuple[Optional[Found], str]:
+    """The answer to a check: ``(the post that has the episode, the note)``.  The post is ``None`` when the episode is not posted, or when
+    its post cannot be told apart (no usable "Message:" line); the note (one line, may be empty) tells why it was not found."""
+    note = " ".join(line_of("note", reply).split())
+    if line_of("found", reply).lower() != "yes":
+        return None, note
+    number = line_of("message", reply)
+    if not re.fullmatch(r"[0-9]{1,12}", number) or int(number) <= 0:
+        return None, note
+    return Found(int(number), line_of("post", reply), line_of("banner", reply), line_of("button", reply).split(" → ")[0].strip()), note
+
+
+def default_caption(name: str) -> str:
+    """The caption of a file that goes to the Database Channel for a replacement: the default one, its name in bold."""
+    return render_caption(DEFAULT_CAPTION, {"filename": split_ext(name)[0]})[:1000]
+
+
+def swap_data(target: int, sent_id: int, same: int, channel: int, post: int) -> str:
+    """The data of the Yes button that swaps the file of message ``same`` of the Database Channel for the episode.  It names the post that has
+    the episode as well when that fits Telegram's limit: a failure can then offer to replace the link of that post instead."""
+    full = f"{PREFIX}:m:{target}:{sent_id}:{same}:{channel}:{post}"
+    return full if len(full.encode()) <= CALLBACK_MAX else f"{PREFIX}:m:{target}:{sent_id}:{same}"
+
+
+def channel_link(channel: int, message: int) -> str:
+    """The link of a message of a channel (``t.me/c/...``: it opens for the members); empty for a chat that is not a channel."""
+    return f"https://t.me/c/{-channel - 1_000_000_000_000}/{message}" if channel < -1_000_000_000_000 and message > 0 else ""
+
+
 def share_link(msg: Any) -> str:
     """The file link of the "Share URL" button of a message ("" when it has none). A Share URL button usually opens Telegram's share
     sheet (t.me/share/url?url=<file link>): that wrapper is taken off."""
@@ -155,13 +260,14 @@ def _why(exc: BaseException) -> str:
     return esc(clip(f"{type(exc).__name__}: {exc}", 250))
 
 
-def offer_text(name: str, episode: str, channel: Optional[int]) -> str:
+def offer_text(name: str, episode: str, channel: Optional[int], extra: str = "") -> str:
     lines = ["📤 <b>Upload this episode to the Database Channel?</b>", _name(name)]
     if channel:
         lines.append(f"🎞 Episode: <b>{esc(episode)}</b>" if episode else "⚠️ No episode number found in the file name (the post uses it).")
         lines.append(f"📣 Channel: <code>{channel}</code>: the channel post bot posts it there.")
     else:
         lines.append("This format has no Channel, so the episode is only uploaded: no post is made.")
+    lines.append(extra)  # (why the question about a post that has the episode was not asked, when there is something to say)
     return "\n".join(line for line in lines if line)
 
 
@@ -213,6 +319,95 @@ def link_question_text() -> str:
 
 def link_text(name: str, url: str) -> str:
     return "\n".join(["✅ <b>Uploaded to the Database Channel</b>", _name(name), "🔗 Share URL:", f"<code>{esc(url)}</code>"])
+
+
+def checking_text(name: str) -> str:
+    return "\n".join(["🔍 <b>Checking whether this episode is already uploaded…</b>", _name(name)])
+
+
+def _message_ref(message: int, link: str) -> str:
+    return f'<a href="{esc(link)}">message {message}</a>' if link else f"message {message}"
+
+
+def replace_question_text(name: str, ask: Ask, found: Found, same: Optional[int] = None, extra: str = "", same_link: str = "") -> str:
+    """The question for an episode that is posted already.  ``same``: the file with this name that is in the Database Channel too (message id),
+    which Yes swaps in place; without it Yes uploads the file and puts its link on the button.  ``extra``: what else there is to say."""
+    where = f"🎞 Season {ask.season}, episode {esc(ask.episode)}"
+    if found.banner:
+        where += f" - in <b>{esc(clip(found.banner, 100))}</b>"
+    lines = ["♻️ <b>This episode is already uploaded in the channel</b>", _name(name), where]
+    if re.fullmatch(r"https?://[^\s\"<>]+", found.link):
+        lines.append(f'📎 <a href="{esc(found.link)}">The post</a>')
+    if found.button:
+        lines.append(f"🔘 Its button: <b>{esc(clip(found.button, 80))}</b>")
+    if same is not None:
+        lines.append(f"🗂 The same file is in the Database Channel: {_message_ref(same, same_link)}")
+    lines.append(extra)
+    if same is not None:
+        lines.append("Do you want to replace it with this file? That file is swapped in place, so the button keeps its link; nothing else changes.")
+    else:
+        lines.append("Do you want to replace it with this file? The link of that button becomes the link of this file; nothing else in the post changes.")
+    return "\n".join(line for line in lines if line)
+
+
+def swapped_text(name: str, same: int, same_link: str = "", buttons_lost: bool = False) -> str:
+    """The file of a message of the Database Channel is the episode now."""
+    lines = [
+        "✅ <b>Replaced in the Database Channel</b>",
+        _name(name),
+        f"🗂 The file of {_message_ref(same, same_link)} is this episode now (default caption).",
+        "Its link is the same as before, so the post keeps working; the post was not touched.",
+    ]
+    if buttons_lost:
+        lines.append("⚠️ Telegram took the buttons off that message with the edit (a user account cannot set buttons). The link still works.")
+    return "\n".join(lines)
+
+
+def swap_failed_text(name: str, reason: str) -> str:
+    return "\n".join(["❌ <b>The file was not replaced</b>", _name(name), esc(clip(reason or "No reason was given.", 600)), "The post was not touched."])
+
+
+def replaced_text(name: str, reply: str) -> str:
+    """The link is replaced: the post and the button as the channel post bot reported them, and its notes."""
+    lines = ["✅ <b>Link replaced</b>", _name(name)]
+    for label, mark in (("channel", "📣"), ("post", ""), ("button", "🔘")):
+        value = line_of(label, reply)
+        if value:
+            lines.append(f"{mark} {esc(clip(value, 250))}".strip())
+    lines += [esc(clip(line.strip(), 200)) for line in (reply or "").splitlines() if line.strip().startswith("ℹ️")]
+    return "\n".join(lines)
+
+
+def replace_failed_text(name: str, reason: str) -> str:
+    return "\n".join(
+        [
+            "❌ <b>The link was not replaced</b>",
+            _name(name),
+            esc(clip(reason or "No reason was given.", 600)),
+            "The file is in the Database Channel; the post was not changed.",
+        ]
+    )
+
+
+def replace_down_text(name: str, seconds: float) -> str:
+    return "\n".join(
+        [
+            "⚠️ <b>The channel post bot is down or not responding</b>",
+            _name(name),
+            f"It did not answer in the communication chat within {int(seconds)} seconds. "
+            "The file is in the Database Channel, but the post was not changed.",
+        ]
+    )
+
+
+def replace_silent_text(name: str, seconds: float) -> str:
+    return "\n".join(
+        [
+            "⚠️ <b>No word from the channel post bot</b>",
+            _name(name),
+            f"It got the message but did not say whether the link was replaced in {int(seconds // 60)} minutes. Check the post, then try again.",
+        ]
+    )
 
 
 def confirm_text(channel: int) -> str:
@@ -286,19 +481,28 @@ class Flow:
     ref: str  # in the notice and echoed in every answer: how the answers find their way back
     inbox: "asyncio.Queue[Tuple[str, str]]" = field(default_factory=asyncio.Queue)  # (ack | ok | fail, the message)
     notice_id: int = 0  # the notice in the communication chat; an answer is a reply to it
+    kind: str = ""  # "check": waits for the answer to a check (what a check says is of no use to any other flow)
 
 
 class DbFlow:
     def __init__(
-        self, client: Any, cfg: Config, *, ack_wait: float = ACK_WAIT, result_wait: float = RESULT_WAIT, delete_wait: float = DELETE_WAIT
+        self, client: Any, cfg: Config, *, ack_wait: float = ACK_WAIT, result_wait: float = RESULT_WAIT, delete_wait: float = DELETE_WAIT,
+        userbot: Any = None,
     ):
         self.client = client
         self.cfg = cfg
+        self.userbot = userbot if userbot is not None else make_userbot(cfg)  # looks for the same file in the Database Channel, and swaps it
+        self.userbot_wait = USERBOT_WAIT
+        self.swap_wait = SWAP_WAIT
         self.ack_wait = ack_wait
         self.result_wait = result_wait
         self.delete_wait = delete_wait
         self.link_wait = LINK_WAIT  # seconds this bot looks for the Share URL button itself before it asks the channel post bot
         self.link_poll = 3.0
+        self.check_enabled = cfg.check_uploaded  # ask whether an episode is posted already before offering the upload
+        self.check_ack_wait = CHECK_ACK_WAIT
+        self.check_wait = CHECK_WAIT
+        self._check_lock = asyncio.Lock()  # one check at a time: the channel post bot reads the whole channel for each
         self.flows: Dict[str, Flow] = {}
         self._busy: Set[Tuple[int, int]] = set()  # (chat, message) of the uploads and deletions under way: a second tap does nothing
         self._tasks: Set["asyncio.Future[Any]"] = set()
@@ -310,11 +514,107 @@ class DbFlow:
         if not isinstance(sent_id, int):
             return  # nothing to point at
         channel = (job.fmt or {}).get("channel")
-        rows = [[("✅ Yes", f"{PREFIX}:y:{target}:{sent_id}:{channel or 0}"), ("❌ No", f"{PREFIX}:n:{target}:{sent_id}")]]
+        reply_to = sent_id if target == job.chat_id else job.msg_id
+        ask = ask_about(job.new_name, channel) if self.check_enabled else None
+        waiting = None
+        if ask is not None:  # is it posted in the channel already?  The answer decides which question this message turns into
+            waiting = await self.client.send_message(
+                job.chat_id, checking_text(job.new_name), parse_mode="html", link_preview=False, reply_to=reply_to
+            )
+        shown = _id_of(waiting)
+        if ask is not None and shown is not None:
+            self._spawn(self._check(job.chat_id, shown, job.new_name, target, sent_id, ask))
+            return
+        text, rows = self._offer(job.new_name, target, sent_id, channel)
         await self.client.send_message(
-            job.chat_id, offer_text(job.new_name, episode_of(job.new_name), channel), buttons=panels.to_buttons(rows),
-            parse_mode="html", link_preview=False, reply_to=sent_id if target == job.chat_id else job.msg_id,
+            job.chat_id, text, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False, reply_to=reply_to
         )
+
+    @staticmethod
+    def _offer(name: str, target: int, sent_id: int, channel: Optional[int], extra: str = "") -> Tuple[str, list]:
+        """The question "Upload this episode to the Database Channel?" and its buttons."""
+        rows = [[("✅ Yes", f"{PREFIX}:y:{target}:{sent_id}:{channel or 0}"), ("❌ No", f"{PREFIX}:n:{target}:{sent_id}")]]
+        return offer_text(name, episode_of(name), channel, extra), rows
+
+    # ------------------------------------------------------------ is it posted already?
+    async def _check(self, chat_id: int, msg_id: int, name: str, target: int, sent_id: int, ask: Ask) -> None:
+        """Ask the channel post bot whether the episode is posted already, and turn the "Checking…" message into the question that fits:
+        "replace it?" when it is, the usual upload offer when it is not (or when the check could not be made)."""
+        found: Optional[Found] = None
+        extra = ""
+        try:
+            found, extra = await self._asked(ask, name)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the usual offer comes
+            log.exception("the check whether the episode is posted already went wrong")
+            extra = f"⚠️ I could not check whether this episode is already uploaded: {_why(exc)}"
+        if found is not None:
+            same, why = await self._same_file(name)  # the second check: is this very file in the Database Channel?
+            yes = swap_data(target, sent_id, same, ask.channel, found.post) if same is not None else f"{PREFIX}:r:{target}:{sent_id}:{ask.channel}:{found.post}"
+            if len(yes.encode()) <= CALLBACK_MAX:
+                no = f"{PREFIX}:n:{target}:{sent_id}"  # the same No as the upload offer has: it asks about the Share URL
+                text = replace_question_text(
+                    name, ask, found, same, "\n".join(line for line in (extra, why) if line),
+                    channel_link(self.cfg.db_channel or 0, same) if same is not None else "",
+                )
+                await self._show(chat_id, msg_id, text, [[("✅ Yes, replace it", yes), ("❌ No", no)]])
+                return
+            extra = "ℹ️ It is posted already, but its data does not fit a button, so it cannot be replaced from here."
+        text, rows = self._offer(name, target, sent_id, ask.channel, extra)
+        await self._show(chat_id, msg_id, text, rows)
+
+    async def _same_file(self, name: str) -> Tuple[Optional[int], str]:
+        """The second check, for an episode that is posted: the newest file with this very name in the Database Channel (its message id),
+        looked for by the userbot.  ``(None, "")`` when there is none, or no userbot is set up (nothing to say); ``(None, a line)`` when the
+        userbot could not look: the link is replaced then, and the line says why."""
+        userbot = self.userbot
+        if userbot is None or not userbot.enabled:
+            return None, ""
+        try:
+            return await asyncio.wait_for(userbot.find_same_name(self.cfg.db_channel, name), self.userbot_wait), ""
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            why = f"it did not answer within {int(self.userbot_wait)} seconds"
+        except UserbotError as exc:
+            why = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("the userbot could not look in the Database Channel")
+            why = f"{type(exc).__name__}: {exc}"
+        return None, f"ℹ️ The userbot could not look for this file in the Database Channel, so the link is replaced instead: {esc(clip(why, 300))}"
+
+    async def _asked(self, ask: Ask, name: str) -> Tuple[Optional[Found], str]:
+        """The check: ``(the post that has the episode or None, a line for the message that says why not, or what the channel post bot
+        noted)``.  Checks wait for their turn: the channel post bot reads the channel for every one of them."""
+        async with self._check_lock:
+            flow = Flow(ref=secrets.token_hex(3), kind="check")
+            self.flows[flow.ref] = flow  # before the notice goes out, so that no answer can come back too early
+            try:
+                try:
+                    note = await self.client.send_message(
+                        self.cfg.comm_chat,
+                        check_notice_text(channel=ask.channel, title=ask.title, season=ask.season, episode=ask.episode, file=name, ref=flow.ref),
+                        parse_mode=None, link_preview=False,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("could not write in the communication chat: %s: %s", type(exc).__name__, exc)
+                    return None, f"⚠️ I could not check whether this episode is already uploaded: I could not write in the communication chat ({_why(exc)})"
+                flow.notice_id = _id_of(note) or 0
+                verdict, reply = await self._answers(flow, _nothing, self.check_wait, ack_wait=self.check_ack_wait)
+            finally:
+                self.flows.pop(flow.ref, None)
+        if verdict == "ok":
+            found, said = read_check(reply)
+            return found, (f"ℹ️ {esc(clip(said, 500))}" if said else "")
+        why = {
+            "fail": classify(reply)[1] or "No reason was given.",
+            "down": f"The channel post bot did not answer within {int(self.check_ack_wait)} seconds (down?).",
+            "silent": f"The channel post bot did not say what it found in {int(self.check_wait)} seconds.",
+        }.get(verdict, "No reason was given.")
+        return None, f"⚠️ I could not check whether this episode is already uploaded: {esc(clip(why, 400))}"
 
     async def on_callback(self, event: Any, parts: list) -> None:
         action = parts[1] if len(parts) > 1 else ""
@@ -323,6 +623,12 @@ class DbFlow:
             return
         if action in ("l", "g", "z") or (action == "n" and len(parts) == 4):
             await self._on_link(event, parts)
+            return
+        if action in ("r", "rr"):
+            await self._on_replace(event, parts)
+            return
+        if action == "m":
+            await self._on_swap(event, parts)
             return
         if action == "n":
             await event.answer()
@@ -453,13 +759,13 @@ class DbFlow:
             formatting_entities=getattr(msg, "entities", None) or None, parse_mode=None,
         )
 
-    async def _answers(self, flow: Flow, on_ack: Any, result_wait: float) -> Tuple[str, str]:
+    async def _answers(self, flow: Flow, on_ack: Any, result_wait: float, ack_wait: Optional[float] = None) -> Tuple[str, str]:
         """Wait for the channel post bot: ``("ok" | "fail", its message)``, ``("down", "")`` when it never acknowledged the notice,
         ``("silent", "")`` when it acknowledged it but never said how it went in ``result_wait`` seconds.  ``on_ack()`` is awaited once,
         when the acknowledgement comes."""
         loop = asyncio.get_running_loop()
         acked = False
-        deadline = loop.time() + self.ack_wait
+        deadline = loop.time() + (self.ack_wait if ack_wait is None else ack_wait)
         while True:
             try:
                 kind, text = await asyncio.wait_for(flow.inbox.get(), timeout=max(0.01, deadline - loop.time()))
@@ -481,6 +787,226 @@ class DbFlow:
             pass
         except Exception as exc:  # noqa: BLE001
             log.warning("could not update the upload message: %s: %s", type(exc).__name__, exc)
+
+    # ----------------------------------------------- replacing the link of a post that has the episode
+    async def _on_replace(self, event: Any, parts: list) -> None:
+        """Yes to "This episode is already uploaded in the channel" (``r``): upload the file and have the post's link replaced;
+        Try again (``rr``) asks the channel post bot again, for a file that is uploaded already."""
+        action = parts[1]
+        try:
+            if len(parts) != {"r": 6, "rr": 5}[action]:
+                raise ValueError(parts)
+            numbers = [int(x) for x in parts[2:]]
+            first, channel, post = (numbers[1], numbers[2], numbers[3]) if action == "r" else (numbers[0], numbers[1], numbers[2])
+            if first <= 0 or channel == 0 or post <= 0:
+                raise ValueError(parts)
+        except ValueError:
+            await event.answer()
+            return
+        key = (event.chat_id, event.message_id)
+        if key in self._busy:
+            await event.answer("I'm already on it…")
+            return
+        self._busy.add(key)
+        try:
+            await event.answer()
+            try:
+                await event.edit(processing_text(""), buttons=None, parse_mode="html")
+            except errors.MessageNotModifiedError:
+                pass
+        except BaseException:
+            self._busy.discard(key)
+            raise
+        self._spawn(self._run_replace(key, *numbers) if action == "r" else self._run_again(key, *numbers))
+
+    async def _run_replace(self, key: Tuple[int, int], source_chat: int, source_id: int, channel: int, post: int) -> None:
+        chat_id, msg_id = key
+        name = ""
+        try:
+            msg = await self.client.get_messages(source_chat, ids=source_id)
+            if msg is None or getattr(msg, "file", None) is None:
+                await self._show(chat_id, msg_id, "❌ <b>That episode is not there anymore</b>\nIt was deleted from the chat, so there is nothing to upload.")
+                return
+            name = getattr(msg.file, "name", None) or ""
+            try:
+                copy = await self.client.send_file(self.cfg.db_channel, msg, caption=default_caption(name), parse_mode="html")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not upload %s to the Database Channel: %s: %s", name, type(exc).__name__, exc)
+                retry = [[("🔁 Try again", f"{PREFIX}:r:{source_chat}:{source_id}:{channel}:{post}"), ("✖ Close", "x:close")]]
+                await self._show(
+                    chat_id, msg_id,
+                    f"❌ <b>The upload to the Database Channel failed</b>\n{_name(name)}\n{_why(exc)}\n"
+                    "Check that the bot is an admin of the Database Channel and can post there.",
+                    retry,
+                )
+                return
+            await self._replace(chat_id, msg_id, name, _id_of(copy) or 0, channel, post)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("replacing the link of the post went wrong")
+            await self._show(chat_id, msg_id, f"❌ <b>Something went wrong</b>\n{_name(name)}\n{_why(exc)}")
+        finally:
+            self._busy.discard(key)
+
+    async def _run_again(self, key: Tuple[int, int], copy_id: int, channel: int, post: int) -> None:
+        """Try again: the file is in the Database Channel already, only the channel post bot is asked again."""
+        chat_id, msg_id = key
+        try:
+            copy = await self.client.get_messages(self.cfg.db_channel, ids=copy_id)
+            if copy is None or getattr(copy, "file", None) is None:
+                await self._show(chat_id, msg_id, "❌ <b>That file is not in the Database Channel anymore</b>\nIt was deleted there, so its link cannot be put on the post.")
+                return
+            await self._replace(chat_id, msg_id, getattr(copy.file, "name", None) or "", copy_id, channel, post)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("replacing the link of the post went wrong")
+            await self._show(chat_id, msg_id, f"❌ <b>Something went wrong</b>\n{_why(exc)}")
+        finally:
+            self._busy.discard(key)
+
+    async def _replace(self, chat_id: int, msg_id: int, name: str, copy_id: int, channel: int, post: int) -> None:
+        """Have the channel post bot put the link of the copy (``copy_id`` in the Database Channel) on the post ``post`` of ``channel``, and
+        show how it went."""
+        done = "✅ Uploaded to the Database Channel"
+        again = [[("🔁 Try again", f"{PREFIX}:rr:{copy_id}:{channel}:{post}"), ("✖ Close", "x:close")]]
+        episode = episode_of(name)
+        if not copy_id or not episode:
+            why = "I do not know which post the file is in the Database Channel." if not copy_id else "The file name has no episode number."
+            await self._show(chat_id, msg_id, f"⚠️ <b>Uploaded, but the link was not replaced</b>\n{_name(name)}\n{why}")
+            return
+        flow = Flow(ref=secrets.token_hex(3))
+        self.flows[flow.ref] = flow  # before the notice goes out, so that no answer can come back too early
+        try:
+            await self._show(chat_id, msg_id, processing_text(name, done, "⏳ Waiting for the channel post bot…"))
+            try:
+                note = await self.client.send_message(
+                    self.cfg.comm_chat,
+                    replace_notice_text(channel=channel, message=post, episode=episode, file=name, post_id=copy_id, ref=flow.ref),
+                    parse_mode=None, link_preview=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not write in the communication chat: %s: %s", type(exc).__name__, exc)
+                await self._show(
+                    chat_id, msg_id,
+                    f"⚠️ <b>Uploaded, but I could not write in the communication chat</b>\n{_name(name)}\n{_why(exc)}\n"
+                    "The post was not changed. Is the bot a member of that chat?",
+                    again,
+                )
+                return
+            flow.notice_id = _id_of(note) or 0
+
+            async def got_it() -> None:
+                await self._show(chat_id, msg_id, processing_text(name, done, "📥 The channel post bot got it and is replacing the link…"))
+
+            verdict, reply = await self._answers(flow, got_it, self.result_wait)
+        finally:
+            self.flows.pop(flow.ref, None)
+        rows = None
+        if verdict == "ok":
+            text = replaced_text(name, reply)
+        elif verdict == "fail":
+            text, rows = replace_failed_text(name, classify(reply)[1]), again
+        elif verdict == "down":
+            text, rows = replace_down_text(name, self.ack_wait), again
+        else:
+            text, rows = replace_silent_text(name, self.result_wait), again
+        await self._show(chat_id, msg_id, text, rows)
+
+    # ----------------------------------------------- swapping the file of the Database Channel (both checks true)
+    async def _on_swap(self, event: Any, parts: list) -> None:
+        """Yes to "This episode is already uploaded in the channel" when the same file is in the Database Channel too (``m``); Try again is
+        the same button."""
+        try:
+            if len(parts) not in (5, 7):
+                raise ValueError(parts)
+            source_chat, source_id, same, *rest = [int(x) for x in parts[2:]]
+            channel, post = (rest[0], rest[1]) if rest else (0, 0)
+            if source_id <= 0 or same <= 0 or (rest and (channel == 0 or post <= 0)):
+                raise ValueError(parts)
+        except ValueError:
+            await event.answer()
+            return
+        key = (event.chat_id, event.message_id)
+        if key in self._busy:
+            await event.answer("I'm already on it…")
+            return
+        self._busy.add(key)
+        try:
+            await event.answer()
+            try:
+                await event.edit(processing_text(""), buttons=None, parse_mode="html")
+            except errors.MessageNotModifiedError:
+                pass
+        except BaseException:
+            self._busy.discard(key)
+            raise
+        self._spawn(self._run_swap(key, source_chat, source_id, same, channel, post))
+
+    async def _run_swap(self, key: Tuple[int, int], source_chat: int, source_id: int, same: int, channel: int, post: int) -> None:
+        """The file goes to the chat of the userbot account (the userbot has to find it there: a file belongs to one account), the userbot swaps
+        it into message ``same`` of the Database Channel with the default caption, and the helper message is deleted again."""
+        chat_id, msg_id = key
+        name, user_id, helper_id = "", 0, None
+        rows = [[("🔁 Try again", swap_data(source_chat, source_id, same, channel, post) if channel and post else f"{PREFIX}:m:{source_chat}:{source_id}:{same}"),
+                 ("✖ Close", "x:close")]]
+        link = f"{PREFIX}:r:{source_chat}:{source_id}:{channel}:{post}"
+        if channel and post and len(link.encode()) <= CALLBACK_MAX:
+            rows.append([("📎 Replace the link instead", link)])  # the other way: upload the file as a new post and put its link on the post
+        try:
+            msg = await self.client.get_messages(source_chat, ids=source_id)
+            if msg is None or getattr(msg, "file", None) is None:
+                await self._show(chat_id, msg_id, "❌ <b>That episode is not there anymore</b>\nIt was deleted from the chat, so there is nothing to swap in.")
+                return
+            name = getattr(msg.file, "name", None) or ""
+            userbot = self.userbot
+            if userbot is None or not userbot.enabled:
+                await self._show(chat_id, msg_id, swap_failed_text(name, "The userbot is not set up (USERBOT_SESSION is empty)."), rows)
+                return
+            await self._show(chat_id, msg_id, processing_text(name, "⏳ Sending the file to the userbot's chat…"))
+            user_id = await asyncio.wait_for(userbot.account_id(), self.swap_wait)
+            username = getattr(await self.client.get_me(), "username", None)
+            if not username:
+                raise UserbotError("This bot has no username, so the userbot cannot find its chat with it.")
+            token = f"dbu-{secrets.token_hex(4)}"
+            try:
+                helper_id = _id_of(await self.client.send_file(user_id, msg, caption=token, parse_mode=None, silent=True))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not send the file to the userbot account: %s: %s", type(exc).__name__, exc)
+                raise UserbotError(
+                    f"The bot could not send the file to the userbot account ({type(exc).__name__}: {exc}). "
+                    "That account has to start this bot (/start) first."
+                ) from exc
+            await self._show(chat_id, msg_id, processing_text(name, "✅ The file is in the userbot's chat", "⏳ The userbot is replacing the file…"))
+            lost = await asyncio.wait_for(
+                userbot.swap(self.cfg.db_channel, same, name=name, token=token, bot=username, caption=default_caption(name)), self.swap_wait
+            )
+            await self._show(chat_id, msg_id, swapped_text(name, same, channel_link(self.cfg.db_channel or 0, same), bool(lost)))
+        except asyncio.CancelledError:
+            raise
+        except asyncio.TimeoutError:
+            await self._show(chat_id, msg_id, swap_failed_text(name, f"The userbot did not finish within {int(self.swap_wait)} seconds."), rows)
+        except UserbotError as exc:
+            await self._show(chat_id, msg_id, swap_failed_text(name, str(exc)), rows)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("swapping the file went wrong")
+            await self._show(chat_id, msg_id, f"❌ <b>Something went wrong</b>\n{_name(name)}\n{_why(exc)}", rows)
+        finally:
+            self._busy.discard(key)
+            if helper_id:
+                try:
+                    await self.client.delete_messages(user_id, [helper_id])
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - at worst a message is left in the chat of the helper account
+                    log.info("could not delete the helper message in the chat of the userbot: %s: %s", type(exc).__name__, exc)
 
     # ------------------------------------------------------- only the Share URL
     async def _on_link(self, event: Any, parts: list) -> None:
@@ -772,7 +1298,7 @@ class DbFlow:
             if kind == "other":
                 return
             flow = self._flow_for(event, text)
-            if flow is not None:
+            if flow is not None and (kind != "ok" or (flow.kind == "check") == bool(_CHECKED.search(text))):
                 flow.inbox.put_nowait((kind, text))
         except Exception:  # noqa: BLE001
             log.exception("could not read a message in the communication chat")
@@ -806,6 +1332,27 @@ class DbFlow:
             task.cancel()
         await asyncio.gather(*list(self._tasks), return_exceptions=True)
         self._tasks.clear()
+        if self.userbot is not None:
+            try:
+                await self.userbot.close()
+            except Exception:  # noqa: BLE001
+                log.debug("the userbot did not close cleanly", exc_info=True)
+
+
+def make_userbot(cfg: Config) -> Any:
+    """The userbot of USERBOT_SESSION; ``None`` when there is none, or when Telethon is not installed."""
+    if not cfg.userbot_session:
+        return None
+    try:
+        from .userbot import Userbot
+    except ImportError:
+        log.error("USERBOT_SESSION is set, but Telethon is not installed (pip install Telethon): the userbot is off")
+        return None
+    return Userbot(cfg)
+
+
+async def _nothing() -> None:
+    return None
 
 
 def _id_of(sent: Any) -> Optional[int]:

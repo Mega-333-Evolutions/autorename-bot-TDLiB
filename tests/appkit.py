@@ -21,6 +21,8 @@ def env_for(tmp_path, **extra):
     return {
         "API_ID": "1", "API_HASH": "h", "BOT_TOKEN": "1:t", "OWNER_ID": str(OWNER), "ADMIN_IDS": str(ADMIN_CFG),
         "LOG_CHANNEL": str(LOG), "TEMP_DIR": str(tmp_path / "work"), "MAX_FILE_MB": "100",
+        "CHECK_UPLOADED": "off",  # (the tests of the question "is it posted already?" switch it on)
+        "TRACK_REPORT": "off",  # (the tests of the report on a manually renamed file's tracks switch it on)
         **extra,
     }
 

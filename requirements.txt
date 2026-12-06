@@ -12,3 +12,5 @@ Pillow>=10.0
 pymediainfo>=6.1
 speedtest-cli>=2.1.3
 uvloop>=0.19; sys_platform != "win32"
+# Only for the userbot (USERBOT_SESSION): it looks for a file in the Database Channel and swaps it, which a bot may not do.
+Telethon>=1.45,<1.46

@@ -32,6 +32,7 @@ STAGGER = 2.0  # when a flood is over, the transfers waiting for it start up to 
 ROUNDS = 6  # how often the end of a flood is looked at again after waiting for it (another one may have come meanwhile)
 EDIT_GAP = 1.1  # seconds between two edits in one chat
 PROGRESS_SHARE = 2.5  # seconds of one chat's edits each running transfer may use: three running means a progress message every 7.5 s
+SHOWN_KINDS = 3  # how many of the things that met flood waits /status names (the most frequent ones)
 
 
 class Slots:
@@ -111,6 +112,7 @@ class FloodControl:
         self.uploads = Slots(self.max_uploads)
         self.downloads = Slots(self.max_downloads)
         self.hits = 0  # flood waits met since the start
+        self.kinds: Dict[str, int] = {}  # ... and what met them: a TDLib request, "send failed" or "download stopped"
         self._until = 0.0  # no new work is started before this time
         self._level = 0  # how many steps the limits are lowered by
         self._episode = -1e9  # when the last flood that lowered the limits began
@@ -119,11 +121,14 @@ class FloodControl:
         self._watching: Dict[int, "weakref.WeakSet[Any]"] = {}
 
     # ------------------------------------------------------------------ the end of a flood
-    def hit(self, seconds: float = 0.0, *, transfer: bool = False) -> None:
-        """Telegram asked for ``seconds`` of quiet (``transfer``: a download or an upload met it).  Until that is over nothing new starts."""
+    def hit(self, seconds: float = 0.0, *, transfer: bool = False, kind: str = "") -> None:
+        """Telegram asked for ``seconds`` of quiet (``transfer``: a download or an upload met it; ``kind``: what met it, for /status).
+        Until that is over nothing new starts."""
         now = self._clock()
         seconds = max(0.0, float(seconds))
         self.hits += 1
+        if kind:
+            self.kinds[kind] = self.kinds.get(kind, 0) + 1
         self._until = max(self._until, now + min(seconds + SLACK, MAX_COOL))
         if not (transfer or seconds >= SERIOUS):  # a flood wait on an edit is the chat's limit, not the connection's
             return
@@ -245,9 +250,18 @@ class FloodControl:
         shared = len(watchers or ()) * PROGRESS_SHARE
         return max(base, shared) * (2 if self._level else 1)
 
+    @staticmethod
+    def _places(slots: Slots, normal: int, noun: str) -> str:
+        """``used/allowed uploads``, and what is allowed when no flood has lowered it, when that is another number."""
+        return f"{slots.used}/{slots.size} {noun}" + (f" (normally {normal})" if slots.size != normal else "")
+
     def describe(self) -> str:
         """One line for /status."""
+        self._recover()  # what a transfer that starts now would be given, not what the last flood left behind
         state = f"holding back for {self.cooling_left():.0f}s" if self.cooling else "no flood"
-        waits = f"{self.hits} flood wait{'' if self.hits == 1 else 's'}"
-        return (f"{self.uploads.used}/{self.uploads.size} uploads · {self.downloads.used}/{self.downloads.size} downloads · "
-                f"{state} · {waits} since the start")
+        waits = f"{self.hits} flood wait{'' if self.hits == 1 else 's'} since the start"
+        if self.kinds:  # a progress edit that was turned down and a file that could not be sent are not the same thing
+            common = sorted(self.kinds.items(), key=lambda item: (-item[1], item[0]))[:SHOWN_KINDS]
+            waits += " (" + ", ".join(f"{kind} {count}" for kind, count in common) + ")"
+        return (f"{self._places(self.uploads, self.max_uploads, 'uploads')} · {self._places(self.downloads, self.max_downloads, 'downloads')} · "
+                f"{state} · {waits}")

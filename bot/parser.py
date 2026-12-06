@@ -100,6 +100,11 @@ _RES_RE = re.compile(_Q + r"\d{3,4}x(\d{3,4})(?![A-Za-z0-9])", re.I)
 _SEP = r"[ ._\-]"  # what may stand between a letter and its number: "S-02 E-08", "S 2 E 8", "S02.E08", "S02 - E08"
 _SE_RE = re.compile(_Q + r"S" + _SEP + r"?(\d{1,2})" + _SEP + r"{0,3}E" + _SEP + r"?(\d{1,4})(?!\d)", re.I)
 _NXN_RE = re.compile(_Q + r"(\d{1,2})x(\d{2,3})(?![A-Za-z0-9])", re.I)
+# the season, a dash and the episode, with no E: "S1-08", "S01 - 12".  The episode has two digits at least (so "S1-3", seasons 1 to 3, and
+# the audio of "S01-5.1" are not episodes) and no letter after it ("S1-1080p" and "S01-10bit" are not either).
+_S_DASH_RE = re.compile(_Q + r"S(\d{1,2})[ ._]{0,2}[-–—][ ._]{0,2}(\d{2,4})(?:v\d+)?(?![A-Za-z0-9])", re.I)
+# an episode of one digit is only one when the whole thing is in brackets, where there is nothing else it could be: "[S1-8]", "(S2-5)"
+_S_TAG_RE = re.compile(r"[\[(]S(\d{1,2})-(\d)(?:v\d+)?[\])]", re.I)
 _SEASON_RE = re.compile(_Q + r"(?:Season|S)[ ._\-]?(\d{1,2})(?![A-Za-z0-9])", re.I)
 _EP_WORD_RE = re.compile(_Q + r"(?:Episode|Ep)[ ._\-]?(\d{1,4})(?!\d)", re.I)
 _E_RE = re.compile(_Q + r"E" + _SEP + r"?(\d{1,4})(?![A-Za-z0-9])", re.I)
@@ -208,7 +213,7 @@ def parse_info(text: str) -> Info:
         season, episode = m.group(1), m.group(2)
         spans.append(m.span())
     else:
-        m = _NXN_RE.search(norm)
+        m = _NXN_RE.search(norm) or _S_DASH_RE.search(norm) or _S_TAG_RE.search(norm)
         if m:
             season, episode = m.group(1), m.group(2)
             spans.append(m.span())

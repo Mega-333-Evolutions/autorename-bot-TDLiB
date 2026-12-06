@@ -600,9 +600,36 @@ async def test_the_status_line_shows_the_lowered_limits_and_counts_the_waits(lin
         assert control.describe().startswith("1/2 uploads · 1/2 downloads · no flood")
     control.hit(8.0, transfer=True)  # one transfer step down: one upload and one download at a time
     held = f"{min(8.0 + flood_module.SLACK, flood_module.MAX_COOL):.0f}"
-    assert control.describe() == f"0/1 uploads · 0/1 downloads · holding back for {held}s · 1 flood wait since the start"
+    assert control.describe() == f"0/1 uploads (normally 2) · 0/1 downloads (normally 2) · holding back for {held}s · 1 flood wait since the start"
     control.hit(1.0)
     assert control.describe().endswith("2 flood waits since the start")  # (one wait is "wait", more are "waits")
+
+
+async def test_a_limit_that_is_one_anyway_is_not_called_lowered_and_one_that_a_flood_lowered_says_what_it_normally_is(line):
+    control = make(line)  # the settings of the bot: one upload and two downloads
+    control.hit(8.0, transfer=True)
+    assert control.describe().startswith("0/1 uploads · 0/1 downloads (normally 2) · holding back for ")  # (one upload is all there ever is)
+    line.now += flood_module.QUIET
+    assert control.describe().startswith("0/1 uploads · 0/2 downloads · no flood")  # and it is the normal number again, with no note
+
+
+async def test_the_status_line_does_not_keep_the_limits_of_a_flood_that_is_long_over(line):
+    control = make(line)
+    control.hit(8.0, transfer=True)
+    assert control.downloads.size == 1
+    line.now += 3600  # nobody started a transfer or edited a progress message since: only the line itself looks at the limits
+    assert control.describe() == "0/1 uploads · 0/2 downloads · no flood · 1 flood wait since the start"
+    assert control.downloads.size == 2  # and what it says is what a transfer that starts now gets
+
+
+async def test_the_flood_waits_are_counted_by_what_met_them_and_the_most_frequent_are_named(line):
+    control = make(line)
+    for kind in ("editMessageText", "download stopped", "editMessageText", "send failed", "download stopped", "deleteMessages", "editMessageText"):
+        control.hit(1.0, kind=kind)
+    control.hit(1.0)  # (a wait that nothing named is counted, but not named)
+    assert control.hits == 8 and control.kinds == {"editMessageText": 3, "download stopped": 2, "send failed": 1, "deleteMessages": 1}
+    # three of them, the most frequent first, and two that are equally frequent in the order of their names (not of their coming)
+    assert control.describe().endswith("8 flood waits since the start (editMessageText 3, download stopped 2, deleteMessages 1)")
 
 
 # ---------------------------------------------------------------------------

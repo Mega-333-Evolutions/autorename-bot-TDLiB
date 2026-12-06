@@ -12,3 +12,7 @@ class FormatError(Exception):
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
+
+
+class UserbotError(Exception):
+    """The userbot could not do what it was asked; the text says why and is meant to be shown."""

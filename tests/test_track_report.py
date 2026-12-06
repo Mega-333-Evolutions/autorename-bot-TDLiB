@@ -1,0 +1,495 @@
+"""The small report after a manually renamed episode (English audio, Japanese audio, English subtitles) and the offer for the
+Database Channel that comes after it."""
+import asyncio
+import itertools
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from bot import app as app_module
+from bot import media, panels
+from bot.app import App
+from bot.config import load_config
+from bot.db import Database
+from bot.media import MediaError, MediaInfo, Stream, track_flags
+from bot.queue import Job
+
+from .appkit import ADMIN_CFG, GUEST, OWNER, env_for
+from .conftest import needs_ffmpeg, run
+from .tgfakes import FakeClient, document_message
+
+DB = -1002000000001  # the Database Channel
+COMM = -1003000000002  # the communication chat
+SHOW = -1004000000003  # the channel the format publishes in
+NAME = "[S01E05] Tokyo Revengers [1080p].mkv"
+SENT = 555  # the id of the episode that was sent
+JOB_MSG = 40  # the id of the message the user sent the file in
+
+
+# ---------------------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------------------
+
+
+def audio(lang="", title=""):
+    return Stream(index=1, kind="audio", codec="aac", lang=lang, title=title, channels=2)
+
+
+def sub(lang="", title="", forced=False):
+    return Stream(index=2, kind="subtitle", codec="subrip", lang=lang, title=title, forced=forced)
+
+
+def info_of(*streams):
+    return MediaInfo(streams=[Stream(index=0, kind="video", codec="h264", width=1280, height=720), *streams])
+
+
+ALL = [audio("eng"), audio("jpn"), sub("eng")]
+
+
+def report_lines(text):
+    return [line for line in text.splitlines() if line.endswith(("✅Yes", "❌No"))]
+
+
+def expected_lines(eng_audio, jpn_audio, eng_subs):
+    word = lambda has: "✅Yes" if has else "❌No"  # noqa: E731
+    return [f"English Audio: {word(eng_audio)}", f"Japanese Audio: {word(jpn_audio)}", f"English Subtitles: {word(eng_subs)}"]
+
+
+# ---------------------------------------------------------------------------
+# which tracks count
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("streams, expected", [
+    ([audio("eng"), audio("jpn"), sub("eng")], (True, True, True)),
+    ([audio("jpn")], (False, True, False)),
+    ([audio("eng")], (True, False, False)),
+    ([], (False, False, False)),
+    # subtitles in other languages are subtitles, but not English ones
+    ([audio("jpn"), sub("spa"), sub("fre"), sub("ger"), sub("por")], (False, True, False)),
+    ([audio("eng"), audio("jpn"), sub("jpn")], (True, True, False)),
+    ([audio("jpn"), sub("hin"), sub("ara"), sub("ind")], (False, True, False)),
+    # one English subtitle track among others is enough
+    ([audio("jpn"), sub("spa"), sub("eng"), sub("fre")], (False, True, True)),
+    # an English audio track is no subtitle, and English subtitles are no English audio
+    ([audio("eng")], (True, False, False)),
+    ([audio("jpn"), sub("eng")], (False, True, True)),
+    ([audio("eng"), sub("jpn")], (True, False, False)),
+    # codes with a region, codes of two and of three letters
+    ([audio("en-US"), audio("ja"), sub("en-GB")], (True, True, True)),
+    ([audio("en"), audio("jpn"), sub("en")], (True, True, True)),
+    # no tag (or none that tells): the name in the title does
+    ([audio("", "English [Dub]"), audio("und", "Japanese"), sub("", "English")], (True, True, True)),
+    ([audio("und", "Original"), sub("und", "Subs")], (False, False, False)),
+    ([audio("und"), sub("und")], (False, False, False)),
+    ([audio("und", "Japanese"), sub("und", "Spanish")], (False, True, False)),
+    # the tag decides when there is one
+    ([sub("jpn", "English")], (False, False, False)),
+    ([sub("eng", "Spanish")], (False, False, True)),
+    ([sub("spa", "English subtitles")], (False, False, False)),
+    # a track that only has English signs and songs is an English track
+    ([sub("eng", "Signs & Songs", forced=True)], (False, False, True)),
+])
+def test_what_a_file_has(streams, expected):
+    assert track_flags(info_of(*streams)) == expected
+
+
+def test_only_audio_and_subtitle_tracks_count():
+    other = [Stream(index=n, kind=kind, lang=lang) for n, (kind, lang) in enumerate(
+        [("video", "eng"), ("video", "jpn"), ("attachment", "eng"), ("data", "jpn"), ("attachment", "jpn")]
+    )]
+    assert track_flags(MediaInfo(streams=other)) == (False, False, False)
+
+
+# ---------------------------------------------------------------------------
+# the text
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flags", list(itertools.product([True, False], repeat=3)))
+def test_the_report_has_the_three_lines_in_order(flags):
+    text = panels.track_report_text(NAME, flags)
+    assert report_lines(text) == expected_lines(*flags)
+    assert NAME in text
+
+
+def test_a_file_that_could_not_be_read_gets_no_yes_or_no():
+    text = panels.track_report_text(NAME, None)
+    assert "couldn't read" in text and NAME in text
+    assert not report_lines(text) and "Audio" not in text and "Subtitles" not in text
+
+
+def test_the_name_is_escaped_and_clipped():
+    text = panels.track_report_text("A&B <i>x</i> " + "y" * 300 + ".mkv", (True, True, True))
+    assert "A&amp;B &lt;i&gt;x&lt;/i&gt;" in text and "<i>" not in text and "y" * 200 not in text
+
+
+# ---------------------------------------------------------------------------
+# the setting
+# ---------------------------------------------------------------------------
+
+
+def test_the_report_is_on_unless_switched_off(tmp_path):
+    env = env_for(tmp_path)
+    del env["TRACK_REPORT"]
+    assert load_config(env).track_report is True
+
+
+@pytest.mark.parametrize("value, expected", [("on", True), ("1", True), ("true", True), ("off", False), ("0", False), ("no", False)])
+def test_the_report_is_switched_with_track_report(tmp_path, value, expected):
+    assert load_config(env_for(tmp_path, TRACK_REPORT=value)).track_report is expected
+
+
+# ---------------------------------------------------------------------------
+# the flow
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+async def make(tmp_path):
+    """Builds the app with the track report and the upload to the Database Channel on (the settings can be changed)."""
+    made = []
+
+    async def build(**extra):
+        env = {"TRACK_REPORT": "on", "DB_CHANNEL": str(DB), "COMMUNICATION_CHAT": str(COMM), **extra}
+        cfg = load_config(env_for(tmp_path, **env))
+        db = Database(f"sqlite+aiosqlite:///{tmp_path}/app{len(made)}.db")
+        await db.init()
+        client = FakeClient()
+        app = App(client, cfg, db)
+        if app.dbflow is not None:
+            app.dbflow.ack_wait, app.dbflow.result_wait, app.dbflow.delete_wait = 2.0, 4.0, 4.0
+            app.dbflow.check_ack_wait, app.dbflow.check_wait = 1.0, 3.0
+        app._register()
+        made.append((app, db))
+        return SimpleNamespace(app=app, client=client, db=db, cfg=cfg, tmp=tmp_path)
+
+    yield build
+    for app, db in made:
+        await app.shutdown()
+        await db.close()
+
+
+@pytest.fixture
+async def rep(make):
+    return await make()
+
+
+@pytest.fixture
+def tracks(monkeypatch):
+    """What ``media.probe`` finds: ``tracks.info`` (an exception is raised instead), or the next of ``tracks.answers`` while there are any.
+    ``tracks.gate`` (an Event) holds every probe back until it is set."""
+    state = SimpleNamespace(info=info_of(*ALL), answers=[], gate=None, calls=[])
+
+    async def probe(path, *args, **kwargs):
+        state.calls.append(Path(path))
+        if state.gate is not None:
+            await state.gate.wait()
+        answer = state.answers.pop(0) if state.answers else state.info
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(media, "probe", probe)
+    return state
+
+
+def episode_job(name=NAME, user=OWNER, chat=OWNER):
+    fmt = {"id": 5, "name": "One Piece", "kind": "manual", "channel": SHOW}
+    return Job(
+        id=1, user_id=user, chat_id=chat, msg_id=JOB_MSG, file_name="original.mkv", size=1, new_name=name, fmt=fmt,
+        status_msg=SimpleNamespace(id=99),
+    )
+
+
+async def settle(rep):
+    await asyncio.gather(*list(rep.app._tasks))
+
+
+async def deliver(rep, name=NAME, *, user=OWNER, chat=OWNER, target=None, data=b"\0" * 4096, wait=True):
+    """The episode is in its chat: what the pipeline does next."""
+    rep.client.file_data[SENT] = data
+    sent = document_message(name, len(data), mid=SENT)
+    await rep.app.renamer.on_delivered(episode_job(name, user=user, chat=chat), chat if target is None else target, sent)
+    if wait:
+        await settle(rep)
+    return sent
+
+
+def texts(rep):
+    return [text for _entity, text, _kw in rep.client.sent]
+
+
+def is_offer(text):
+    return "Upload this episode to the Database Channel?" in text
+
+
+async def test_the_report_comes_after_the_episode_and_before_the_offer(rep, tracks):
+    await deliver(rep)
+    report, offer = texts(rep)
+    assert report_lines(report) == expected_lines(True, True, True) and NAME in report
+    assert is_offer(offer)
+
+
+async def test_the_report_and_the_offer_answer_the_episode(rep, tracks):
+    await deliver(rep)
+    assert [(entity, kw["reply_to"]) for entity, _text, kw in rep.client.sent] == [(OWNER, SENT)] * 2
+    assert rep.client.sent[0][2]["parse_mode"] == "html" and rep.client.sent[0][2]["link_preview"] is False  # the file name is no link to preview
+
+
+async def test_an_episode_sent_to_a_channel_gets_report_and_offer_in_the_chat_of_the_user(rep, tracks):
+    await deliver(rep, target=SHOW)
+    assert [(entity, kw["reply_to"]) for entity, _text, kw in rep.client.sent] == [(OWNER, JOB_MSG)] * 2
+    assert report_lines(texts(rep)[0]) and is_offer(texts(rep)[1])
+    assert rep.client.downloaded_to[0][0] == SENT  # the tracks are read from the copy in the channel
+
+
+@pytest.mark.parametrize("streams, expected", [
+    ([audio("eng"), audio("jpn"), sub("eng")], (True, True, True)),
+    ([audio("jpn"), sub("eng")], (False, True, True)),
+    ([audio("eng"), audio("jpn")], (True, True, False)),
+    ([audio("jpn"), sub("spa"), sub("fre")], (False, True, False)),  # subtitles, but none in English
+    ([audio("jpn")], (False, True, False)),
+])
+async def test_the_report_says_what_the_file_has(rep, tracks, streams, expected):
+    tracks.info = info_of(*streams)
+    await deliver(rep)
+    assert report_lines(texts(rep)[0]) == expected_lines(*expected)
+
+
+async def test_a_guest_admin_gets_no_report(rep, tracks):
+    rep.app.guests.add(GUEST)
+    assert rep.app.is_guest(GUEST)
+    await deliver(rep, user=GUEST)
+    assert rep.client.sent == [] and tracks.calls == [] and rep.client.downloaded_to == []  # guests get no offer either
+
+
+async def test_an_admin_gets_it(rep, tracks):
+    assert not rep.app.is_guest(ADMIN_CFG)
+    await deliver(rep, user=ADMIN_CFG)
+    assert report_lines(texts(rep)[0]) and is_offer(texts(rep)[1])
+
+
+@pytest.mark.parametrize("name", [
+    "[S01E05] Tokyo Revengers [1080p].mkv", "Show S01E05.mp4", "Show S01E05.m4v", "Show S01E05.avi", "Show S01E05.webm",
+    "Show S01E05.MKV", "Show S01E05.mov",
+])
+async def test_videos_get_the_report(rep, tracks, name):
+    await deliver(rep, name)
+    assert report_lines(texts(rep)[0]) and is_offer(texts(rep)[1])
+
+
+@pytest.mark.parametrize("name", ["Show S01E05.zip", "Show S01E05.pdf", "Show S01E05", "Show S01E05.mp3", "Show S01E05.flac", "Show S01E05.srt"])
+async def test_what_is_no_video_gets_the_offer_only(rep, tracks, name):
+    await deliver(rep, name)
+    (offer,) = texts(rep)
+    assert is_offer(offer) and tracks.calls == [] and rep.client.downloaded_to == []
+
+
+async def test_with_the_report_off_only_the_offer_comes(make, tracks):
+    off = await make(TRACK_REPORT="off")
+    await deliver(off)
+    (offer,) = texts(off)
+    assert is_offer(offer) and tracks.calls == [] and off.client.downloaded_to == []
+
+
+async def test_without_the_database_channel_the_report_still_comes(make, tracks):
+    only = await make(DB_CHANNEL="", COMMUNICATION_CHAT="")
+    assert only.app.dbflow is None
+    await deliver(only)
+    (report,) = texts(only)
+    assert report_lines(report) == expected_lines(True, True, True)
+
+
+async def test_a_file_in_an_auto_format_gets_no_report(rep, tracks):
+    job = episode_job()
+    job.fmt = {"id": 6, "name": "Auto", "kind": "auto", "channel": None}
+    rep.client.file_data[SENT] = b"\0" * 10
+    await rep.app.renamer._after_delivery(job, OWNER, document_message(NAME, 10, mid=SENT))
+    await settle(rep)
+    assert rep.client.sent == [] and tracks.calls == []
+
+
+async def test_the_check_question_comes_after_the_report_too(make, tracks):
+    chk = await make(CHECK_UPLOADED="on")
+    await deliver(chk)
+    first, second = texts(chk)[:2]
+    assert report_lines(first) and "Checking whether this episode is already uploaded" in second
+
+
+async def test_the_worker_is_not_held_up_while_the_tracks_are_read(rep, tracks):
+    tracks.gate = asyncio.Event()
+    await asyncio.wait_for(deliver(rep, wait=False), 2)  # the hook is back at once ... (a hook that waits for the report fails here)
+    await asyncio.sleep(0.05)
+    assert rep.client.sent == [] and rep.app._tasks  # ... and the report is still being made
+    tracks.gate.set()
+    await settle(rep)
+    assert report_lines(texts(rep)[0]) and is_offer(texts(rep)[1])
+
+
+async def test_the_start_of_the_file_is_what_is_read_and_it_is_cleaned_up(rep, tracks):
+    await deliver(rep)
+    (message_id, dest, max_bytes), = rep.client.downloaded_to
+    assert message_id == SENT and max_bytes == app_module.TRACKS_PROBE_BYTES
+    assert dest.name == "probe.mkv" and not dest.parent.exists() and tracks.calls == [dest]
+
+
+async def test_a_file_that_needs_to_be_read_whole_says_so_and_the_report_replaces_that_message(rep, tracks, monkeypatch):
+    monkeypatch.setattr(app_module, "TRACKS_PROBE_BYTES", 10)
+    tracks.answers = [MediaError("moov atom not found"), info_of(audio("jpn"), sub("eng"))]
+    await deliver(rep, "Show S01E05.mp4", data=b"\0" * 100)
+    assert [max_bytes for _id, _dest, max_bytes in rep.client.downloaded_to] == [10, None]
+    status, offer = texts(rep)
+    assert "needs the whole file" in status and is_offer(offer)
+    assert rep.client.sent[0][2]["reply_to"] == SENT and rep.client.sent[0][2]["link_preview"] is False  # the status answers the episode too
+    (entity, report, kw), = rep.client.edited
+    assert entity.id == 2001 and report_lines(report) == expected_lines(False, True, True)  # the status message turned into the report
+    assert not any(report_lines(t) for t in texts(rep))
+    assert not rep.client.downloaded_to[0][1].parent.exists()
+
+
+async def test_a_status_message_that_cannot_be_edited_is_followed_by_the_report_as_a_new_message(rep, tracks, monkeypatch):
+    monkeypatch.setattr(app_module, "TRACKS_PROBE_BYTES", 10)
+    tracks.answers = [MediaError("moov atom not found"), info_of(audio("eng"))]
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeError("the message is gone")
+
+    monkeypatch.setattr(rep.client, "edit_message", refuse)
+    await deliver(rep, "Show S01E05.mp4", data=b"\0" * 100)
+    status, report, offer = texts(rep)
+    assert "needs the whole file" in status and report_lines(report) == expected_lines(True, False, False) and is_offer(offer)
+    assert rep.client.sent[1][2]["reply_to"] == SENT and rep.client.sent[1][2]["link_preview"] is False  # the new message answers the episode
+
+
+async def test_a_file_too_big_to_read_whole_is_not_downloaded_whole(rep, tracks, monkeypatch):
+    monkeypatch.setattr(app_module, "TRACKS_PROBE_BYTES", 10)
+    monkeypatch.setattr(app_module, "TRACKS_FULL_LIMIT", 50)
+    tracks.info = MediaError("moov atom not found")
+    await deliver(rep, "Show S01E05.mp4", data=b"\0" * 100)
+    assert len(rep.client.downloaded_to) == 1
+    report, offer = texts(rep)
+    assert "couldn't read" in report and is_offer(offer)
+
+
+@pytest.mark.parametrize("found", [MediaError("Invalid data found when processing input"), MediaInfo(streams=[])])
+async def test_a_file_whose_tracks_cannot_be_read_is_told_so_and_the_offer_still_comes(rep, tracks, found):
+    tracks.info = found
+    await deliver(rep)
+    report, offer = texts(rep)
+    assert "couldn't read" in report and not report_lines(report) and is_offer(offer)
+
+
+async def test_a_file_that_is_read_and_has_none_of_the_three_gets_three_noes(rep, tracks):
+    tracks.info = info_of()  # a video and nothing else
+    await deliver(rep)
+    assert report_lines(texts(rep)[0]) == expected_lines(False, False, False)
+
+
+async def test_a_download_that_fails_is_told_so_and_the_offer_still_comes(rep, tracks, monkeypatch, caplog):
+    async def refuse(*args, **kwargs):
+        raise RuntimeError("the start of the file could not be downloaded")
+
+    monkeypatch.setattr(rep.client, "download_to", refuse)
+    with caplog.at_level(logging.WARNING):
+        await deliver(rep)
+    report, offer = texts(rep)
+    assert "couldn't read" in report and not report_lines(report) and is_offer(offer)
+    assert "could not read the tracks" in caplog.text and tracks.calls == []
+
+
+async def test_a_read_that_takes_too_long_does_not_hold_the_offer_back(rep, tracks, monkeypatch):
+    monkeypatch.setattr(app_module, "REPORT_WAIT", 0.05)
+    tracks.gate = asyncio.Event()  # never opened
+    await asyncio.wait_for(deliver(rep), 5)  # (without a limit this would wait for ever)
+    report, offer = texts(rep)
+    assert "couldn't read" in report and is_offer(offer)
+    assert not tracks.calls[0].parent.exists()  # the folder of the file is removed all the same
+
+
+async def test_a_report_that_goes_wrong_does_not_stop_the_offer(rep, tracks, monkeypatch, caplog):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(rep.app, "_report_tracks", broken)
+    with caplog.at_level(logging.ERROR):
+        await deliver(rep)
+    (offer,) = texts(rep)
+    assert is_offer(offer) and "could not report the tracks" in caplog.text
+
+
+async def test_an_offer_that_goes_wrong_is_logged_and_does_not_escape(rep, tracks, monkeypatch, caplog):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(rep.app, "_offer_upload", broken)
+    with caplog.at_level(logging.ERROR):
+        await deliver(rep)
+    assert report_lines(texts(rep)[0]) and "could not offer the upload to the Database Channel" in caplog.text
+
+
+async def test_a_message_without_an_id_is_left_alone(rep, tracks):
+    await rep.app.renamer.on_delivered(episode_job(), OWNER, SimpleNamespace())
+    await settle(rep)
+    assert rep.client.sent == [] and tracks.calls == []
+
+
+# ---------------------------------------------------------------------------
+# real files
+# ---------------------------------------------------------------------------
+
+
+def build_mkv(folder, media_dir, audio_langs, sub_langs, name="real.mkv"):
+    """A small MKV: video, one audio track per language of ``audio_langs`` and one subtitle track per language of ``sub_langs``."""
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"]
+    for n, _lang in enumerate(audio_langs):
+        cmd += ["-f", "lavfi", "-i", f"sine=frequency={220 * (n + 1)}:duration=1"]
+    for _lang in sub_langs:
+        cmd += ["-i", str(media_dir / "b.srt")]
+    cmd += ["-map", "0:v"]
+    cmd += [arg for n in range(len(audio_langs)) for arg in ("-map", f"{n + 1}:a")]
+    cmd += [arg for n in range(len(sub_langs)) for arg in ("-map", f"{len(audio_langs) + 1 + n}:s")]
+    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-c:s", "srt"]
+    for n, lang in enumerate(audio_langs):
+        cmd += [f"-metadata:s:a:{n}", f"language={lang}"]
+    for n, lang in enumerate(sub_langs):
+        cmd += [f"-metadata:s:s:{n}", f"language={lang}"]
+    cmd.append(str(folder / name))
+    run(cmd)
+    return folder / name
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("audio_langs, sub_langs, expected", [
+    (["eng", "jpn"], ["eng"], (True, True, True)),
+    (["jpn", "eng"], ["spa", "fre", "ger"], (True, True, False)),  # three subtitle tracks, none of them English
+    (["jpn"], [], (False, True, False)),
+    (["eng"], ["jpn", "eng"], (True, False, True)),
+    (["hin", "tam"], ["hin"], (False, False, False)),
+])
+async def test_the_report_of_a_real_file(rep, media_dir, tmp_path, audio_langs, sub_langs, expected):
+    path = build_mkv(tmp_path, media_dir, audio_langs, sub_langs)  # (nothing is replaced: the real ffprobe reads the file)
+    await deliver(rep, data=path.read_bytes())
+    report, offer = texts(rep)
+    assert report_lines(report) == expected_lines(*expected) and is_offer(offer)
+
+
+@needs_ffmpeg
+async def test_the_report_of_the_sample_with_japanese_and_english_tracks(rep, media_dir):
+    await deliver(rep, data=(media_dir / "sample.mkv").read_bytes())  # audio jpn, eng, hin; subtitles jpn, eng
+    assert report_lines(texts(rep)[0]) == expected_lines(True, True, True)
+
+
+@needs_ffmpeg
+async def test_the_report_of_a_real_mp4(rep, media_dir):
+    await deliver(rep, "Show S01E05.mp4", data=(media_dir / "sample.mp4").read_bytes())  # audio jpn, eng; one English subtitle
+    assert report_lines(texts(rep)[0]) == expected_lines(True, True, True)
+
+
+@needs_ffmpeg
+async def test_a_file_that_is_no_media_at_all_is_told_so(rep, tmp_path):
+    await deliver(rep, data=b"this is no video" * 100)
+    report, offer = texts(rep)
+    assert "couldn't read" in report and not report_lines(report) and is_offer(offer)

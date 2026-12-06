@@ -505,6 +505,18 @@ async def test_a_message_given_as_the_file_is_copied_with_the_new_caption(td, tg
     assert request_of(td)["reply_markup"]["rows"][0][0]["text"] == "A"
 
 
+async def test_a_silent_file_is_sent_without_a_notification(td, tg):
+    original = Message(td_message(document_content("a.mkv"), chat_id=5, plain_id=10))
+    await tg.send_file(7, original, caption="x", parse_mode=None, silent=True)
+    await tg.send_file(7, original, caption="x", parse_mode=None)
+    holding(td, [])
+    await tg.send_file(7, b"abc", silent=True, attributes=[E.DocumentAttributeFilename("a.txt")])
+    copy_silent, copy_loud, upload_silent = td.calls("sendMessage")
+    assert copy_silent["options"] == {"@type": "messageSendOptions", "disable_notification": True}
+    assert "options" not in copy_loud
+    assert upload_silent["options"] == {"@type": "messageSendOptions", "disable_notification": True}
+
+
 async def test_a_persistent_file_id_is_sent_as_the_kind_of_file_it_is(td, tg):
     await tg.send_file(5, remote_id(1, 4), caption="v")
     await tg.send_file(5, remote_id(1, 2))

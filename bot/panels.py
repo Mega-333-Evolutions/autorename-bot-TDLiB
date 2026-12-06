@@ -516,6 +516,15 @@ def check_text(mode: str, name_info: Any, caption_info: Any, new_name: str) -> s
     )
 
 
+def track_report_text(name: str, flags: Optional[Tuple[bool, bool, bool]]) -> str:
+    """The report after a manual rename: ``flags`` is (English audio, Japanese audio, English subtitles), ``None`` when the tracks could not be read."""
+    head = f"🎧 <b>Track report</b>\n<code>{esc(clip(name, 120))}</code>"
+    if flags is None:
+        return head + "\nI couldn't read the tracks of this file."
+    labels = ("English Audio", "Japanese Audio", "English Subtitles")
+    return head + "\n\n" + "\n".join(f"{label}: {'✅Yes' if has else '❌No'}" for label, has in zip(labels, flags))
+
+
 def ethumb_prompt(minutes: int) -> Panel:
     text = (
         "<b>🖼 EXTRACT THUMBNAIL</b>\n\n"

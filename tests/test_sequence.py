@@ -24,6 +24,8 @@ def names(items):
         ("[SubsPlease] Tokyo Revengers - 05 (1080p) [ABCD1234].mkv", (1, 5)),
         ("Show.S02E14.720p.mkv", (2, 14)),
         ("Show 1x07.mkv", (1, 7)),
+        ("[S1-08] Dragon Ball Super Beerus [1080p].mkv", (1, 8)),
+        ("[S2-10] Dragon Ball Super Beerus [1080p].mkv", (2, 10)),
         ("One Piece [1146] 720p.mkv", (1, 1146)),
         ("Some Movie 2023 1080p.mkv", (None, None)),
         ("holiday video.mp4", (None, None)),
