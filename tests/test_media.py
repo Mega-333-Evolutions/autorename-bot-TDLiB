@@ -17,6 +17,7 @@ from bot.media import (
     frame_seeks,
     image_size,
     make_video_thumbnail,
+    needs_mkv,
     parse_probe,
     parse_track_tokens,
     prepare_thumb,
@@ -722,3 +723,206 @@ async def test_a_thumbnail_is_tried_nearer_the_start_when_there_is_no_picture_wh
     out = tmp_path / "t.jpg"
     assert await make_video_thumbnail(media_dir / "sample.mkv", out, 1400.0)  # ten percent of that is far past the end of the sample
     assert out.read_bytes()[:2] == b"\xff\xd8"
+
+
+# ---------------------------------------------------------------------------
+# an MP4 goes out as an MKV
+# ---------------------------------------------------------------------------
+
+MP4_FORMAT = "mov,mp4,m4a,3gp,3g2,mj2"
+
+
+def mp4_info(*extra):
+    """An MP4 the way ffprobe describes it: video, Japanese and English audio, an English ``mov_text`` subtitle, and what is given."""
+    return MediaInfo(
+        duration=2, format_name=MP4_FORMAT,
+        streams=[
+            Stream(0, "video", codec="h264", width=320, height=240),
+            Stream(1, "audio", codec="aac", lang="jpn", channels=2),
+            Stream(2, "audio", codec="aac", lang="eng", channels=2),
+            Stream(3, "subtitle", codec="mov_text", lang="eng"),
+            *extra,
+        ],
+    )
+
+
+def maps_of(plan):
+    return [plan.args[i + 1] for i, a in enumerate(plan.args) if a == "-map"]
+
+
+@pytest.mark.parametrize("format_name, expected", [
+    (MP4_FORMAT, True), ("mov,mp4,m4a,3gp,3g2,mj2", True), ("avi", True), ("mpegts", True), ("", True),
+    ("matroska,webm", False), ("matroska", False), ("webm", False),
+])
+def test_only_a_file_that_is_not_matroska_has_to_be_remuxed_to_become_an_mkv(format_name, expected):
+    assert needs_mkv(MediaInfo(format_name=format_name)) is expected
+
+
+def test_an_mp4_is_remuxed_to_mkv_even_with_metadata_off():
+    plan = build_plan(mp4_info(), {"metadata_on": False}, ".mkv", to_mkv=True)
+    assert plan is not None
+    assert maps_of(plan) == ["0:0", "0:1", "0:2", "0:3"]
+    assert plan.args[:4] == ["-map_metadata", "0", "-map_chapters", "0"]
+    assert plan.args[plan.args.index("-c") + 1] == "copy"
+    assert plan.expect == {"video": 1, "audio": 2, "subtitle": 1}
+
+
+def test_without_to_mkv_nothing_is_remuxed_when_metadata_is_off_or_there_is_nothing_to_change():
+    assert build_plan(mp4_info(), {"metadata_on": False}, ".mkv") is None
+    assert build_plan(mp4_info(), {"metadata_on": True, "meta": {}}, ".mkv") is None
+
+
+def test_metadata_settings_are_not_applied_while_metadata_is_off_but_the_remux_still_is():
+    settings = {"metadata_on": False, "keep_audio": ["english"], "keep_subtitle": ["spanish"], "meta": {"title": "T", "audio": "{lang}"}}
+    plan = build_plan(mp4_info(), settings, ".mkv", to_mkv=True)
+    assert plan is not None and maps_of(plan) == ["0:0", "0:1", "0:2", "0:3"]  # every track, nothing dropped
+    assert "-metadata" not in plan.args and not any(a.startswith("-metadata:s") for a in plan.args) and plan.titles == [] and plan.tags == {}
+    assert not any(a.startswith("-disposition") for a in plan.args)
+
+
+def test_the_text_subtitles_of_an_mp4_are_written_as_srt_and_nothing_else_is_converted():
+    info = mp4_info(Stream(4, "subtitle", codec="subrip", lang="spa"), Stream(5, "subtitle", codec="tx3g", lang="fre"))
+    plan = build_plan(info, {"metadata_on": False}, ".mkv", to_mkv=True)
+    # the subtitles come out in this order: mov_text, subrip, tx3g -> only the first and the third are converted
+    assert plan.args.count("-c:s:0") == 1 and plan.args[plan.args.index("-c:s:0") + 1] == "srt"
+    assert "-c:s:1" not in plan.args
+    assert plan.args[plan.args.index("-c:s:2") + 1] == "srt"
+    assert "-c:v" not in plan.args and "-c:a" not in plan.args  # video and audio are copied as they are
+    assert plan.args.index("-c:s:0") > plan.args.index("copy")
+
+
+def test_an_mp4_without_text_subtitles_has_nothing_converted():
+    info = MediaInfo(format_name=MP4_FORMAT, streams=[Stream(0, "video", codec="h264"), Stream(1, "audio", codec="aac", lang="eng")])
+    plan = build_plan(info, {"metadata_on": False}, ".mkv", to_mkv=True)
+    assert plan is not None and not any(a.startswith("-c:s") for a in plan.args)
+
+
+def test_the_subtitle_numbers_of_srt_follow_the_tracks_that_are_kept():
+    info = mp4_info(Stream(4, "subtitle", codec="mov_text", lang="spa"))
+    plan = build_plan(info, {"metadata_on": True, "keep_subtitle": ["spanish"], "meta": {}}, ".mkv", to_mkv=True)
+    assert maps_of(plan) == ["0:0", "0:1", "0:2", "0:4"] and plan.args[plan.args.index("-c:s:0") + 1] == "srt"
+    assert "-c:s:1" not in plan.args
+
+
+@pytest.mark.parametrize("captions", ["eia_608", "eia_708", "cc_dec"])
+def test_what_matroska_cannot_hold_is_left_out_of_the_mkv(captions):
+    info = mp4_info(
+        Stream(4, "data", codec="bin_data"),  # a timecode
+        Stream(5, "video", codec="mjpeg", attached_pic=True),  # a cover picture
+        Stream(6, "subtitle", codec=captions),  # closed captions
+    )
+    plan = build_plan(info, {"metadata_on": False}, ".mkv", to_mkv=True)
+    assert maps_of(plan) == ["0:0", "0:1", "0:2", "0:3"]
+    assert plan.expect == {"video": 1, "audio": 2, "subtitle": 1}
+
+
+def test_a_plain_remux_to_the_same_kind_of_file_still_keeps_data_and_covers():
+    info = mp4_info(Stream(4, "data", codec="bin_data"), Stream(5, "video", codec="mjpeg", attached_pic=True))
+    plan = build_plan(info, {"metadata_on": True, "meta": {"title": "T"}}, ".mp4")
+    assert maps_of(plan) == ["0:0", "0:5", "0:1", "0:2", "0:3", "0:4"]
+
+
+def test_an_mp4_that_becomes_an_mkv_is_not_forced_to_stay_an_mp4():
+    # without to_mkv an MP4 called .mkv is kept an MP4 (-f mp4); the file that is being made into an MKV must get the muxer of its name
+    info = mp4_info()
+    assert build_plan(info, {"metadata_on": True, "meta": {"title": "T"}}, ".mkv").args.count("-f") == 1
+    plan = build_plan(info, {"metadata_on": True, "meta": {"title": "T"}}, ".mkv", to_mkv=True)
+    assert "-f" not in plan.args
+
+
+def test_metadata_and_tracks_are_applied_while_the_mp4_is_made_an_mkv():
+    settings = {"metadata_on": True, "keep_audio": ["english", "japanese"], "keep_subtitle": ["english"],
+                "meta": {"title": "T", "audio": "{lang}", "subtitle": "{lang}"}}
+    plan = build_plan(mp4_info(), settings, ".mkv", to_mkv=True)
+    assert maps_of(plan) == ["0:0", "0:2", "0:1", "0:3"]
+    assert plan.args[plan.args.index("-c:s:0") + 1] == "srt"
+    assert "title=T" in plan.args and "title=English" in plan.args and "title=Japanese" in plan.args
+    assert plan.args[plan.args.index("-disposition:a:0") + 1] == "+default"
+    assert plan.expect == {"video": 1, "audio": 2, "subtitle": 1} and plan.tags == {"title": "T"}
+
+
+def test_to_mkv_is_for_video_containers_only():
+    assert build_plan(mp4_info(), {"metadata_on": False}, ".avi", to_mkv=True) is None
+    assert build_plan(MediaInfo(streams=[Stream(0, "audio", codec="mp3")]), {"metadata_on": False}, ".mp3", to_mkv=True) is None
+
+
+@needs_ffmpeg
+async def test_an_mp4_with_text_subtitles_becomes_a_real_mkv_with_every_track(media_dir, tmp_path):
+    """A plain copy fails on the ``mov_text`` subtitles of an MP4 (Matroska has no place for them): they are written as SRT."""
+    src = media_dir / "sample.mp4"
+    info = await probe(src)
+    assert needs_mkv(info) and [s.codec for s in info.subtitles] == ["mov_text"]
+    plan = build_plan(info, {"metadata_on": False}, ".mkv", to_mkv=True)
+    dst = tmp_path / "out.mkv"
+    await apply_plan(src, dst, plan)
+    out = await probe(dst)
+    assert "matroska" in out.format_name and not needs_mkv(out)
+    assert [s.lang for s in out.audio] == ["jpn", "eng"] and [s.codec for s in out.audio] == ["aac", "aac"]  # copied: not converted
+    assert [(s.codec, s.lang) for s in out.subtitles] == [("subrip", "eng")]
+    assert [s.codec for s in out.video] == ["h264"] and (out.width, out.height) == (320, 240)
+    problems, notes = check_remux(info, plan, out, dst.stat().st_size)
+    assert problems == [] and notes == []
+
+
+@needs_ffmpeg
+async def test_the_subtitle_text_survives_the_conversion_to_srt(media_dir, tmp_path):
+    import subprocess
+
+    dst = tmp_path / "out.mkv"
+    src = media_dir / "sample.mp4"
+    await apply_plan(src, dst, build_plan(await probe(src), {"metadata_on": False}, ".mkv", to_mkv=True))
+    text = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(dst), "-map", "0:s:0", "-f", "srt", "-"], check=True, capture_output=True
+    ).stdout.decode()
+    assert "hello" in text  # the one line of tests/conftest.py's b.srt
+
+
+@needs_ffmpeg
+async def test_a_data_track_a_cover_picture_and_chapters_of_an_mp4(media_dir, tmp_path):
+    """What breaks a plain ``-map 0`` copy into Matroska ("Only audio, video, and subtitles are supported"): a timecode track."""
+    import subprocess
+
+    cover = tmp_path / "cover.png"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=64x64:d=1", "-frames:v", "1", str(cover)], check=True)
+    src = tmp_path / "episode.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=15", "-f", "lavfi",
+         "-i", "sine=frequency=440:duration=2", "-i", str(media_dir / "b.srt"), "-i", str(cover), "-i", str(media_dir / "meta.ffmeta"),
+         "-map", "0:v", "-map", "1:a", "-map", "2:s", "-map", "3:v", "-map_metadata", "4", "-map_chapters", "4",
+         "-c:v:0", "libx264", "-preset", "ultrafast", "-pix_fmt:v:0", "yuv420p", "-c:a", "aac", "-c:s", "mov_text",
+         "-c:v:1", "mjpeg", "-pix_fmt:v:1", "yuvj420p", "-disposition:v:1", "attached_pic", "-timecode", "01:00:00:00", str(src)],
+        check=True,
+    )
+    info = await probe(src)
+    assert any(s.attached_pic for s in info.streams) and any(s.kind == "data" for s in info.streams)
+    assert len(ffprobe_json(src, "-show_chapters")["chapters"]) == 2
+    plan = build_plan(info, {"metadata_on": False}, ".mkv", to_mkv=True)
+    dst = tmp_path / "out.mkv"
+    await apply_plan(src, dst, plan)
+    out = await probe(dst)
+    assert "matroska" in out.format_name
+    assert [s.kind for s in out.streams] == ["video", "audio", "subtitle"]  # no data track, no cover picture
+    assert len(ffprobe_json(dst, "-show_chapters")["chapters"]) == 2 and out.tags.get("title") == "Original Title"
+    assert check_remux(info, plan, out, dst.stat().st_size) == ([], [])
+
+
+@needs_ffmpeg
+async def test_metadata_and_tracks_are_applied_while_a_real_mp4_becomes_an_mkv(media_dir, tmp_path):
+    src = media_dir / "sample.mp4"
+    info = await probe(src)
+    settings = {"metadata_on": True, "keep_audio": ["english"], "meta": {"title": "Tokyo Revengers", "audio": "{lang}", "subtitle": "{lang}"}}
+    plan = build_plan(info, settings, ".mkv", to_mkv=True)
+    dst = tmp_path / "out.mkv"
+    await apply_plan(src, dst, plan)
+    out = await probe(dst)
+    assert "matroska" in out.format_name and out.tags["title"] == "Tokyo Revengers"
+    assert [(s.lang, s.title) for s in out.audio] == [("eng", "English")] and [s.title for s in out.subtitles] == ["English"]
+    assert check_remux(info, plan, out, dst.stat().st_size) == ([], [])
+
+
+@needs_ffmpeg
+async def test_a_matroska_file_called_mp4_does_not_need_the_remux(media_dir, tmp_path):
+    src = tmp_path / "episode.mp4"
+    src.write_bytes((media_dir / "sample.mkv").read_bytes())
+    assert not needs_mkv(await probe(src))
+

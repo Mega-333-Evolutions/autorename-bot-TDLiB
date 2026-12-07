@@ -56,6 +56,14 @@ def split_ext(name: str, known_only: bool = False) -> Tuple[str, str]:
     return name, ""
 
 
+OUTPUT_EXTS = {".mp4": ".mkv"}  # what a renamed file's extension becomes: an episode sent as an MP4 goes out as an MKV (see pipeline)
+
+
+def output_ext(ext: str) -> str:
+    """The extension a renamed file gets: ``.mp4`` (in any case) becomes ``.mkv``, every other one stays as it is."""
+    return OUTPUT_EXTS.get((ext or "").lower(), ext)
+
+
 def finalize_name(stem: str, ext: str, max_bytes: int = MAX_NAME_BYTES) -> str:
     """Join stem and extension, truncating the stem so the result fits ``max_bytes``."""
     stem = stem.strip()
@@ -445,6 +453,7 @@ def compute_new_name(
     stem, ext = split_ext(original_name)
     if not ext:
         ext = original_ext or ""
+    ext = output_ext(ext)
     info = parse_info(stem)
     if mode == "caption" and caption.strip():
         cinfo = parse_caption(caption)

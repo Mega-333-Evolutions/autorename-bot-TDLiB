@@ -10,7 +10,7 @@ from PIL import Image
 from bot import app as appmod
 from bot.tg import types
 
-from .appkit import OWNER, STRANGER, auto_thumb, click, data_of, jpeg, say, send_doc
+from .appkit import OWNER, STRANGER, auto_thumb, click, data_of, jpeg, only_the_picture_menu, say, send_doc
 from .conftest import needs_ffmpeg
 from .tgfakes import FakeEvent, FakeMessage, dispatch, document_message
 
@@ -161,11 +161,11 @@ async def test_it_handles_one_file_per_command(ctx):
     assert "Queued" in later.texts[0]  # normal auto-rename is back
 
 
-async def test_a_photo_while_waiting_is_ignored_and_the_wait_goes_on(ctx):
+async def test_a_photo_while_waiting_is_not_taken_and_the_wait_goes_on(ctx):
     await say(ctx, OWNER, "/ethumb")
     ev = FakeEvent(OWNER, message=FakeMessage("", photo=True, mid=80), photo_bytes=jpeg())
     await dispatch(ctx.client, ev)
-    assert ev.out == [] and await auto_thumb(ctx) is None and ctx.app.modes[OWNER].kind == "ethumb"  # a photo is nobody's thumbnail
+    assert only_the_picture_menu(ev) and await auto_thumb(ctx) is None and ctx.app.modes[OWNER].kind == "ethumb"  # a photo is nobody's thumbnail
 
 
 async def test_cancel_and_the_stop_button_end_it(ctx):

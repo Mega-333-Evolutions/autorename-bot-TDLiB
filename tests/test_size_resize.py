@@ -8,7 +8,7 @@ from PIL import Image
 from bot import app as appmod
 from bot import media
 
-from .appkit import OWNER, STRANGER, click, jpeg, say
+from .appkit import OWNER, STRANGER, click, jpeg, only_the_picture_menu, say
 from .tgfakes import FakeEvent, FakeMessage, dispatch, document_message, make_file
 
 FULL_HD = (1920, 1080)
@@ -385,4 +385,4 @@ async def test_a_picture_sent_after_the_command_is_not_resized_and_nothing_waits
     assert "Reply to a picture" in ev.texts[0] and not ctx.app.modes and not ctx.app.pending
     ev = FakeEvent(OWNER, message=photo(ctx, mid=80), photo_bytes=jpeg())
     await dispatch(ctx.client, ev)
-    assert ev.out == [] and ctx.client.files == []
+    assert only_the_picture_menu(ev) and ctx.client.files == [] and not ctx.app.pending  # it is asked about, nothing is resized

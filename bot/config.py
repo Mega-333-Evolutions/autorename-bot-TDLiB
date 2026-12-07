@@ -57,6 +57,19 @@ def _get_chat(env: Mapping[str, str], name: str) -> Optional[int]:
     return -1_000_000_000_000 - value if value > 0 else value
 
 
+def _get_seconds(env: Mapping[str, str], name: str, default: float, top: float) -> float:
+    """A number of seconds from ``0`` to ``top`` (``off``, ``no`` and the like mean 0; empty: the default)."""
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in {"off", "no", "false", "none"}:
+        return 0.0
+    try:
+        return max(0.0, min(float(raw), top))
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a number of seconds, got {raw!r}") from exc
+
+
 def _get_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
     raw = env.get(name, "").strip().lower()
     if not raw:
@@ -90,6 +103,7 @@ class Config:
     check_uploaded: bool = True  # before it offers the upload of a manually renamed episode, ask whether it is posted already (see dbflow)
     userbot_session: str = ""  # a Telethon string session of a normal account: looks for a file in the Database Channel and swaps it (see userbot)
     track_report: bool = True  # after a manual rename: a report of the English audio, Japanese audio and English subtitles of the file (not for guests)
+    single_file_wait: float = 3.0  # seconds the bot waits after a file to see whether more come: a lone file gets a menu, files that come together are renamed (0 = off)
 
     @property
     def max_file_bytes(self) -> int:
@@ -154,4 +168,5 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> Config:
         check_uploaded=_get_bool(env, "CHECK_UPLOADED", True),
         userbot_session=_env_any(env, "USERBOT_SESSION"),
         track_report=_get_bool(env, "TRACK_REPORT", True),
+        single_file_wait=_get_seconds(env, "SINGLE_FILE_WAIT", 3.0, 30.0),
     )

@@ -1078,3 +1078,212 @@ async def test_a_cancel_while_ffmpeg_runs_is_still_a_cancel(env, monkeypatch):
     client, renamer, job = real(env)
     await renamer.process(job)
     assert job.state == "cancelled" and client.sent == []
+
+
+# ---------------------------------------------------------------------------
+# an MP4 goes out as an MKV
+# ---------------------------------------------------------------------------
+
+MP4_NAME = "[SubsPlease] Tokyo Revengers - 05 (1080p).mp4"
+MKV_NAME = "[S01E05] Tokyo Revengers [1080p].mkv"
+
+
+def an_mp4(env, **kwargs):
+    kwargs.setdefault("src", "sample.mp4")
+    return make(env, name=MP4_NAME, mime="video/mp4", **kwargs)
+
+
+@needs_ffmpeg
+async def test_an_mp4_is_sent_as_a_real_mkv_named_so(env):
+    client, renamer, job = an_mp4(env)
+    assert job.new_name == MKV_NAME
+    await renamer.process(job)
+    assert job.state == "done"
+    (target, _sent_file, kw), = client.sent
+    by_type = {type(a): a for a in kw["attributes"]}
+    assert by_type[types.DocumentAttributeFilename].file_name == MKV_NAME and kw["mime_type"] == "video/x-matroska"
+    assert _sent_file.suffix == ".mkv" and client.uploads[0].suffix == ".mkv"
+    out = await probe(client.uploads[0])
+    assert "matroska" in out.format_name  # not an MP4 with an .mkv name
+    assert [s.lang for s in out.audio] == ["jpn", "eng"] and [(s.codec, s.lang) for s in out.subtitles] == [("subrip", "eng")]
+    video = by_type[types.DocumentAttributeVideo]
+    assert (video.w, video.h) == (320, 240) and video.supports_streaming
+    assert "tracks (1 video · 2 audio · 1 subtitles)" in client.edits[-1][0] and MKV_NAME in client.edits[-1][0]
+    assert not (Path(env.cfg.temp_dir) / "job1").exists()
+
+
+@needs_ffmpeg
+async def test_the_progress_message_says_the_mp4_is_being_made_an_mkv(env):
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert any("Making an MKV" in text for text, _buttons in client.edits)
+    assert not any("Applying metadata" in text for text, _buttons in client.edits)
+
+
+@needs_ffmpeg
+async def test_the_progress_message_for_metadata_alone_does_not_say_mkv(env):
+    await env.db.update_settings(42, metadata_on=True, meta={"title": "Tokyo Revengers"})
+    client, renamer, job = make(env)
+    await renamer.process(job)
+    assert any("Applying metadata" in text for text, _buttons in client.edits)
+    assert not any("Making an MKV" in text for text, _buttons in client.edits)
+
+
+@needs_ffmpeg
+async def test_the_plan_is_made_for_the_mkv_that_goes_out(env, monkeypatch):
+    seen = []
+    original = media.build_plan
+
+    def spy(info, settings, ext, to_mkv=False):
+        seen.append((ext, to_mkv))
+        return original(info, settings, ext, to_mkv=to_mkv)
+
+    monkeypatch.setattr(media, "build_plan", spy)
+    await env.db.update_settings(42, metadata_on=True, meta={"title": "Tokyo Revengers"})
+    client, renamer, job = an_mp4(env)  # a real MP4: remuxed into Matroska
+    await renamer.process(job)
+    client, renamer, job = an_mp4(env, src="sample.mkv")  # Matroska called .mp4: it stays Matroska, with the metadata
+    await renamer.process(job)
+    assert seen == [(".mkv", True), (".mkv", False)]
+
+
+@needs_ffmpeg
+async def test_an_mp4_is_made_an_mkv_whatever_the_metadata_setting_is(env):
+    await env.db.update_settings(42, metadata_on=False)
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert "matroska" in (await probe(client.uploads[0])).format_name and job.state == "done"
+
+
+@needs_ffmpeg
+async def test_metadata_and_tracks_are_applied_while_an_mp4_is_made_an_mkv(env):
+    await env.db.update_settings(
+        42, metadata_on=True, keep_audio=["english"], keep_subtitle=["english"], meta={"title": "Tokyo Revengers", "audio": "{lang}"},
+    )
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    out = await probe(client.uploads[0])
+    assert "matroska" in out.format_name and out.tags.get("title") == "Tokyo Revengers"
+    assert [(s.lang, s.title) for s in out.audio] == [("eng", "English")] and [s.lang for s in out.subtitles] == ["eng"]
+    assert job.state == "done" and client.sent[0][2]["mime_type"] == "video/x-matroska"
+
+
+@needs_ffmpeg
+async def test_a_manual_format_gets_an_mkv_from_an_mp4_too(env):
+    fmt = await env.db.create_format(42, "One Piece", kind="manual")
+    await env.db.update_format(42, fmt["id"], template="One Piece - E{episode}", meta={"title": "One Piece"})
+    client, renamer, job = an_mp4(env)
+    job.fmt = await env.db.get_format(42, fmt["id"])
+    job.new_name, _ = compute_new_name(template="One Piece - E{episode}", mode="filename", original_name=MP4_NAME, original_ext=".mp4")
+    assert job.new_name == "One Piece - E05.mkv"
+    await renamer.process(job)
+    out = await probe(client.uploads[0])
+    assert "matroska" in out.format_name and out.tags.get("title") == "One Piece" and client.sent[0][2]["mime_type"] == "video/x-matroska"
+
+
+@needs_ffmpeg
+async def test_the_ext_in_a_caption_is_mkv_for_an_mp4(env):
+    client, renamer, job = an_mp4(env)
+    job.fmt = await make_auto(env, caption="{filename}.{ext}")
+    await renamer.process(job)
+    assert client.sent[0][2]["caption"] == "[S01E05] Tokyo Revengers [1080p].mkv"
+
+
+@needs_ffmpeg
+async def test_a_matroska_file_called_mp4_is_only_renamed(env):
+    client, renamer, job = an_mp4(env, src="sample.mkv")
+    await renamer.process(job)
+    assert job.state == "done" and client.uploads[0].read_bytes() == (env.media_dir / "sample.mkv").read_bytes()  # nothing was remuxed
+    assert client.sent[0][2]["attributes"][0].file_name == MKV_NAME and client.sent[0][2]["mime_type"] == "video/x-matroska"
+    assert not any("Making an MKV" in text for text, _buttons in client.edits)
+
+
+@needs_ffmpeg
+async def test_an_mkv_is_not_remuxed_when_there_is_nothing_to_change(env):
+    client, renamer, job = make(env)
+    await renamer.process(job)
+    assert client.uploads[0].read_bytes() == (env.media_dir / "sample.mkv").read_bytes()
+
+
+@needs_ffmpeg
+async def test_other_containers_keep_their_extension_and_their_bytes(env):
+    client, renamer, job = make(env, name="[SubsPlease] Tokyo Revengers - 05 (1080p).mov", src="sample.mp4", mime="video/quicktime")
+    assert job.new_name.endswith(".mov")
+    await renamer.process(job)
+    assert client.uploads[0].read_bytes() == (env.media_dir / "sample.mp4").read_bytes() and client.uploads[0].suffix == ".mov"
+
+
+@needs_ffmpeg
+async def test_an_mp4_that_cannot_be_read_is_never_sent_under_an_mkv_name(env):
+    import os
+
+    garbage = env.tmp / "garbage.mp4"
+    garbage.write_bytes(os.urandom(4000))
+    client, renamer, job = an_mp4(env, src=str(garbage))
+    await renamer.process(job)
+    assert job.state == "failed" and client.sent == []
+    assert "can&#x27;t make an MKV of it" in client.edits[-1][0] or "can't make an MKV of it" in client.edits[-1][0]
+    assert not (Path(env.cfg.temp_dir) / "job1").exists()
+
+
+@needs_ffmpeg
+async def test_an_mp4_that_ffmpeg_cannot_remux_is_not_sent_as_it_was(env, monkeypatch):
+    async def boom(*args, **kwargs):
+        raise MediaError("ffmpeg failed: boom")
+
+    monkeypatch.setattr(media, "apply_plan", boom)
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert job.state == "failed" and client.sent == []
+    assert "make an MKV of it (ffmpeg failed: boom)" in client.edits[-1][0]
+    assert job.result.state == "failed" and "ffmpeg failed: boom" in job.result.reason
+
+
+@needs_ffmpeg
+async def test_an_mkv_that_lost_a_track_is_not_sent(env, monkeypatch):
+    monkeypatch.setattr(media, "check_remux", lambda *args: (["only 1 of 2 audio tracks came through"], []))
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert job.state == "failed" and client.sent == []
+    assert "only 1 of 2 audio tracks came through" in client.edits[-1][0]
+    assert not list(Path(env.cfg.temp_dir).glob("job1*"))  # the half-made file is gone as well
+
+
+@needs_ffmpeg
+async def test_the_remux_to_mkv_is_planned_for_in_the_disk_space_check(env, monkeypatch):
+    seen = []
+    original = Renamer._check_space
+
+    def spy(self, work, size, will_remux):
+        seen.append(will_remux)
+        return original(self, work, size, will_remux)
+
+    monkeypatch.setattr(Renamer, "_check_space", spy)
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    client, renamer, job = make(env)
+    await renamer.process(job)
+    assert seen == [True, False]
+
+
+@needs_ffmpeg
+async def test_a_cancel_while_an_mp4_is_made_an_mkv_is_still_a_cancel(env, monkeypatch):
+    from bot.errors import Cancelled
+
+    async def stopped(*args, **kwargs):
+        raise Cancelled()
+
+    monkeypatch.setattr(media, "apply_plan", stopped)
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert job.state == "cancelled" and client.sent == []
+
+
+def test_container_change_is_for_an_mp4_that_gets_an_mkv_name():
+    from bot.pipeline import container_change
+
+    assert container_change(".mp4", "a.mkv") and container_change(".MP4", "a.MKV")
+    assert not container_change(".mp4", "a.mp4")  # a job whose name still says mp4 is left as it is
+    assert not container_change(".mkv", "a.mkv") and not container_change(".avi", "a.mkv") and not container_change(".mp4", "a.avi")
+    assert not container_change("", "a.mkv")
+

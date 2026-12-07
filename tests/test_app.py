@@ -19,7 +19,7 @@ from bot.queue import JobQueue
 from .conftest import needs_ffmpeg
 from .appkit import (
     ADMIN_CFG, ADMIN_DB, EPISODE, EPISODE_NEW, GUEST, LOG, OWNER, STRANGER, auto_thumb, autofmt, click, data_of, edit_auto, env_for,
-    jpeg, prefs, say, send_doc, set_auto_thumb,
+    jpeg, only_the_picture_menu, prefs, say, send_doc, set_auto_thumb,
 )
 from .tgfakes import (
     FakeCallback, FakeClient, FakeEvent, FakeMessage, dispatch, document_message, flat_buttons, make_file, variables_line,
@@ -313,13 +313,13 @@ async def send_photo(ctx, mid=20, sender=OWNER, data=None, **kw):
 
 async def test_a_photo_sent_or_forwarded_to_the_bot_is_not_made_a_thumbnail(ctx):
     ev = await send_photo(ctx)
-    assert ev.out == [] and ctx.client.files == [] and ctx.client.edited == []  # no answer, nothing saved
+    assert only_the_picture_menu(ev) and ctx.client.files == [] and ctx.client.edited == []  # it is asked about, nothing is saved
     assert await ctx.db.count_formats(OWNER) == 0  # not even a format was made for it
 
     auto = await ctx.db.create_format(OWNER, "Auto", kind="auto")
     manual = await ctx.db.create_format(OWNER, "Manual", kind="manual")
-    assert (await send_photo(ctx, 21)).out == []
-    assert (await send_photo(ctx, 22, fwd=True)).out == []  # a forwarded one is no different
+    assert only_the_picture_menu(await send_photo(ctx, 21))
+    assert only_the_picture_menu(await send_photo(ctx, 22, fwd=True))  # a forwarded one is no different
     assert await ctx.db.get_format_thumb(OWNER, auto["id"]) is None and await ctx.db.get_format_thumb(OWNER, manual["id"]) is None
     assert not (await autofmt(ctx))["has_thumb"] and ctx.client.files == []
 
@@ -328,11 +328,11 @@ async def test_only_the_thumbnail_prompt_of_a_format_takes_a_photo(ctx):
     auto = await ctx.db.create_format(OWNER, "Auto", kind="auto")
     for kind in ("remove", "mt_title", "keep_audio"):  # no other prompt takes it
         ctx.app.pending[OWNER] = Pending(kind, OWNER, 1, "rename", False, time.time() + 100)
-        assert (await send_photo(ctx)).out == [] and ctx.app.pending[OWNER].kind == kind
+        assert only_the_picture_menu(await send_photo(ctx)) and ctx.app.pending[OWNER].kind == kind
     ctx.app.pending[OWNER] = Pending("fmt:template", OWNER, 1, "formats", False, time.time() + 100, fid=auto["id"])
-    assert (await send_photo(ctx)).out == [] and ctx.app.pending[OWNER].kind == "fmt:template"
+    assert only_the_picture_menu(await send_photo(ctx)) and ctx.app.pending[OWNER].kind == "fmt:template"
     ctx.app.pending[OWNER] = Pending("fmt:thumb", OWNER, 1, "formats", False, time.time() - 1, fid=auto["id"])  # one that ran out
-    assert (await send_photo(ctx)).out == []
+    assert only_the_picture_menu(await send_photo(ctx))
     assert await ctx.db.get_format_thumb(OWNER, auto["id"]) is None
 
     ctx.app.pending[OWNER] = Pending("fmt:thumb", OWNER, 500, "formats", False, time.time() + 100, fid=auto["id"])
@@ -487,7 +487,7 @@ async def test_a_file_without_a_name_gets_a_generated_one(ctx):
     ev = FakeEvent(OWNER, message=FakeMessage("", mid=77, file=make_file(None, 1024, "video/mp4", ext=".mp4"), video=True))
     await dispatch(ctx.client, ev)
     (job,) = ctx.app.queue.jobs.values()
-    assert job.file_name == "video_77.mp4" and job.new_name.endswith(".mp4")
+    assert job.file_name == "video_77.mp4" and job.new_name.endswith(".mkv")
 
 
 # ---------------------------------------------------------------------------

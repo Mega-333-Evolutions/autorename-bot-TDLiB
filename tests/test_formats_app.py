@@ -10,7 +10,7 @@ from bot.db import MAX_FORMATS
 from bot.formats import KIND_LABELS
 from bot.parser import DEFAULT_TEMPLATE
 
-from .appkit import ADMIN_CFG, EPISODE, OWNER, autofmt, click, data_of, jpeg, say, send_doc
+from .appkit import ADMIN_CFG, EPISODE, OWNER, autofmt, click, data_of, jpeg, only_the_picture_menu, say, send_doc
 from .tgfakes import FakeEvent, FakeMessage, dispatch, document_message, flat_buttons
 
 ONE_PIECE = "1147 - One Piece [Dual] 720p @Anime_X_Universe.mkv"
@@ -305,7 +305,7 @@ async def test_a_photo_after_cancelling_the_thumbnail_prompt_is_not_a_thumbnail(
     assert OWNER not in ctx.app.pending
     ev = FakeEvent(OWNER, message=FakeMessage("", mid=900, photo=True), photo_bytes=jpeg())
     await dispatch(ctx.client, ev)
-    assert ev.out == [] and await ctx.db.get_format_thumb(OWNER, manual["id"]) is None and await autofmt(ctx) is None
+    assert only_the_picture_menu(ev) and await ctx.db.get_format_thumb(OWNER, manual["id"]) is None and await autofmt(ctx) is None
 
 
 async def test_deleting_a_format_asks_first(ctx):

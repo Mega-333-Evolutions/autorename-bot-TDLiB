@@ -232,6 +232,18 @@ def test_the_help_lists_size_and_resize_and_says_where_a_format_is_edited():
     assert "Caption & Thumbnail" not in text and "Send a photo" not in text  # both are gone
 
 
+def test_the_texts_say_files_sent_together_are_auto_renamed_and_a_lone_file_or_a_picture_gets_a_menu():
+    shown = {name: visible(panel[0]) for name, panel in every_panel(settings(), auto=sample_format(kind="auto")).items()}
+    assert "Send just one file and I'll ask what to do with it" in shown["home_user"]
+    assert "Send one file and I ask what to do" in shown["help"] and "Set thumbnail, Size or Resize" in shown["help"]
+    for name in ("formats_home", "auto_menu", "auto_list", "auto_format_in_use"):
+        assert "together" in shown[name], name  # the auto format is for the files sent together
+        assert "every file you send" not in shown[name], name
+    for name in ("formats_home", "manual_list"):
+        assert "menu of a single file you send" in shown[name], name  # a manual format is picked from the lone-file menu
+    assert "A single file you send asks what to do with it" in shown["auto_menu"]
+
+
 def test_home_metadata_line_says_what_the_auto_format_in_use_will_do():
     def line(s, auto=None):
         return re.search(r"Metadata: (ON|OFF)", visible(panels.home(s, owner=False, auto=auto)[0])).group(1)

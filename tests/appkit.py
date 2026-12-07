@@ -23,6 +23,7 @@ def env_for(tmp_path, **extra):
         "LOG_CHANNEL": str(LOG), "TEMP_DIR": str(tmp_path / "work"), "MAX_FILE_MB": "100",
         "CHECK_UPLOADED": "off",  # (the tests of the question "is it posted already?" switch it on)
         "TRACK_REPORT": "off",  # (the tests of the report on a manually renamed file's tracks switch it on)
+        "SINGLE_FILE_WAIT": "0",  # a file is renamed at once (the tests of the menu of a lone file give it a wait)
         **extra,
     }
 
@@ -38,6 +39,50 @@ async def ctx(tmp_path):
     yield SimpleNamespace(app=app, client=client, db=db, cfg=cfg, tmp=tmp_path)
     await app.shutdown()
     await db.close()
+
+
+WAIT = 0.05  # how long a file waits for a second one in the tests that have a wait (the real wait is 3 seconds)
+
+
+@pytest.fixture
+async def held(tmp_path):
+    """The bot with a short wait for a second file (the ``ctx`` renames every file at once)."""
+    cfg = load_config(env_for(tmp_path, SINGLE_FILE_WAIT=str(WAIT)))
+    db = Database(f"sqlite+aiosqlite:///{tmp_path}/held.db")
+    await db.init()
+    client = FakeClient()
+    app = App(client, cfg, db)
+    app._register()
+    yield SimpleNamespace(app=app, client=client, db=db, cfg=cfg, tmp=tmp_path)
+    await app.shutdown()
+    await db.close()
+
+
+def file_message(ctx, name=EPISODE, mid=10, uid=OWNER, album=None, size=50 * 1024 * 1024, **kw):
+    """A file that Telegram can find again (what the buttons of a menu ask for), not sent to the bot yet."""
+    message = document_message(name, size, mid=mid, **kw)
+    message.sender_id = message.chat_id = uid
+    message.grouped_id = album
+    ctx.client.messages[mid] = message
+    return message
+
+
+async def send(ctx, name=EPISODE, mid=10, uid=OWNER, **kw):
+    """A user sends a file to the bot."""
+    ev = FakeEvent(uid, message=file_message(ctx, name, mid, uid, **kw))
+    await dispatch(ctx.client, ev)
+    return ev
+
+
+async def when_alone(ctx, uid=OWNER):
+    """Let the time that the waiting file has to be alone run out: its menu is there afterwards."""
+    _event, task = ctx.app._lone[uid]
+    await task
+
+
+def queued(ctx):
+    """The ids of the messages of the files in the queue."""
+    return sorted(job.msg_id for job in ctx.app.queue.jobs.values())
 
 
 async def say(ctx, sender, text="", **kw):
@@ -107,3 +152,8 @@ def jpeg(size=(640, 480)):
 
 def data_of(buttons):
     return [d for _l, d in flat_buttons(buttons)]
+
+
+def only_the_picture_menu(ev):
+    """Did the bot answer a picture with nothing but the menu of what to do with it (Set thumbnail, Size, Resize)?"""
+    return len(ev.out) == 1 and "What should I do with this picture?" in ev.out[0][0]

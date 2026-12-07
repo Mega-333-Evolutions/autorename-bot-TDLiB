@@ -80,6 +80,11 @@ def source_ext(message: Any, original_name: str) -> str:
     return ext
 
 
+def container_change(ext: str, new_name: str) -> bool:
+    """Is this file an MP4 that goes out as an MKV?  (It was sent as .mp4 and its new name ends in .mkv: see ``parser.output_ext``.)"""
+    return ext.lower() == ".mp4" and split_ext(new_name)[1].lower() == ".mkv"
+
+
 def original_name_of(message: Any) -> str:
     f = message.file
     if f is not None and f.name:
@@ -274,6 +279,8 @@ class Renamer:
             reason = "it is small, so there is little to gain"
         elif not self._room_for_stream(size):
             reason = "the disk has no room for the two copies streaming keeps"
+        elif container_change(ext, job.new_name):
+            reason = "an MP4 is made into an MKV, which changes the file"
         elif s["metadata_on"]:
             reason = "metadata and tracks change the file"
         elif send_type == "video" and video is None:
@@ -477,7 +484,7 @@ class Renamer:
 
         if await self._stream(job, s, msg, orig_name, ext, send_type, size, reporter, started):
             return
-        self._check_space(work, size, will_remux=bool(s["metadata_on"]))
+        self._check_space(work, size, will_remux=bool(s["metadata_on"]) or container_change(ext, job.new_name))
 
         # ---- download ------------------------------------------------------------
         async with self._turn(job, reporter, "download"):
@@ -498,14 +505,21 @@ class Renamer:
             except MediaError as exc:
                 log.info("ffprobe could not read %s: %s", orig_name, exc)
         warnings = list(job.notes)
-        plan = media.build_plan(info, s, ext) if (info is not None and s["metadata_on"]) else None
+        # An MP4 goes out as an MKV (its new name says so): remuxed, nothing re-encoded.  A file that is Matroska already (called .mp4)
+        # only gets the new name.  What cannot be read cannot be remuxed, and an MP4 is never sent under an .mkv name.
+        want_mkv = container_change(ext, job.new_name)
+        if want_mkv and info is None:
+            raise MediaError("can't make an MKV of it: the file could not be read")
+        to_mkv = want_mkv and info is not None and media.needs_mkv(info)
+        out_ext = split_ext(job.new_name)[1] if want_mkv else ext
+        plan = media.build_plan(info, s, out_ext, to_mkv=to_mkv) if (info is not None and (s["metadata_on"] or to_mkv)) else None
         if s["metadata_on"] and plan is None and info is not None and ext.lower() not in (media.VIDEO_CONTAINERS | media.AUDIO_TAG_EXTS):
             warnings.append(f"Metadata is not supported for {ext or 'this file type'}, so it was skipped.")
         tracks = ""  # what the new file holds, for the line that says what was checked
         if plan is not None:
             warnings.extend(plan.warnings)
-            reporter.set_stage("⚙️ Applying metadata & tracks", 0)
-            out = work / f"out{ext}"
+            reporter.set_stage("⚙️ Making an MKV" if to_mkv else "⚙️ Applying metadata & tracks", 0)
+            out = work / f"out{out_ext}"
             problems: List[str] = []
             notes: List[str] = []
             try:
@@ -514,6 +528,10 @@ class Renamer:
                 problems, notes = media.check_remux(info, plan, made, out.stat().st_size)
             except MediaError as exc:
                 problems = [str(exc)]
+            if problems and to_mkv:
+                out.unlink(missing_ok=True)
+                log.error("%s: could not be made into an MKV: %s", job.new_name, "; ".join(problems))
+                raise MediaError("can't make an MKV of it (" + "; ".join(problems) + ")")
             if problems:  # a file that is not what was asked for is not sent: the original goes out as it is, and the user is told
                 out.unlink(missing_ok=True)
                 log.error("%s: ffmpeg's file was not used: %s", job.new_name, "; ".join(problems))
@@ -558,7 +576,7 @@ class Renamer:
 
         # ---- caption ---------------------------------------------------------------------
         caption = make_caption(
-            s["caption"], new_name=job.new_name, orig_name=orig_name, ext=ext, size=final_size,
+            s["caption"], new_name=job.new_name, orig_name=orig_name, ext=out_ext, size=final_size,
             duration=(info.duration if info else 0) or 0,
         )
 

@@ -21,16 +21,17 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 | Area | What you get |
 |---|---|
 | Renaming | Template naming `{title} {season} {episode} {1episode} {2episode} {3episode} {quality} {year} {codec} {filename} {ext}` (the numbered episodes add zeros in front, see *Naming templates*), a filename parser (anime / movie / series styles), words to strip, illegal characters cleaned |
-| Saved formats | **12 auto formats and 12 manual formats** (`/format`). Each has its own template, **caption**, thumbnail, Title / Author / Artist / Audio / Subtitle / Video titles and Keep Audio / Keep Subtitle lists. The **auto format** in use (chosen in the `/start` menu) renames every file you send; with a **manual format** you use `/rename` → pick one → send one file. A format can be **copied** to the other kind and **shared** with another user of the bot (see below) |
+| Saved formats | **12 auto formats and 12 manual formats** (`/format`). Each has its own template, **caption**, thumbnail, Title / Author / Artist / Audio / Subtitle / Video titles and Keep Audio / Keep Subtitle lists. The **auto format** in use (chosen in the `/start` menu) renames the files you send together (a forwarded batch); a file you send **alone** gets a menu where you tap a manual format or **Autorename**, or `/rename` → pick one → send one file (see *A file or a picture sent alone*). A format can be **copied** to the other kind and **shared** with another user of the bot (see below) |
+| One file |  A file you send **alone** gets a menu: your manual formats, **Autorename**, and **Tracks / Check / MediaInfo / DC / Ethumb**, with no `/rename` and no reply. Files that come together are renamed with the auto format as always (see *A file or a picture sent alone*) |
 | Rename mode | **Filename** or **Caption**: read the details from the file name or from the message caption (`/mode`) |
-| File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension never changes |
-| Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself) |
+| File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension stays the same, except that an **`.mp4` goes out as an `.mkv`** (a real one, see *MP4 files become MKV*) |
+| Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself: its menu has **Set thumbnail**, where you pick the format) |
 | Metadata and tracks | **Default metadata** (`/metadata` panel): titles to write into the files, and **Keep Audio / Keep Subtitle**, which keeps only the listed tracks, in your order (stream copy, nothing is re-encoded). A format copies it with one tap: **Apply default metadata** |
 | Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel is swapped in place (see *The userbot*) |
-| Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles"), see *Track report* |
+| Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles", and a *Signs & Songs* track does not count), see *Track report* |
 | Episode order | `/sequence` → send files in any order → `/sort`: they come back in episode order (season, then episode, then quality), with the **missing** and **repeated** episodes listed. After a batch of renames the bot also offers to do this by itself (**Yes / No / Send more**), and puts the text messages you sent among the files back in their places if you want |
 | Inspect | `/check` (what the bot reads from a name and caption), `/tracks`, `/mediainfo` (everything MediaInfo can read, on a **Telegraph page**), `/dc` (the data center a file is stored on) |
-| Pictures | `/ethumb` (the thumbnail of a file or video), `/size` (the dimensions of a picture) and `/resize 720 1080` (the picture at exactly that size): reply to the picture |
+| Pictures | `/ethumb` (the thumbnail of a file or video), `/size` (the dimensions of a picture) and `/resize 720 1080` (the picture at exactly that size): reply to the picture. Or just **send the picture**: its menu has **Set thumbnail** (for an auto or a manual format), **Size** and **Resize** (see *A file or a picture sent alone*) |
 | Speed test | `/speed`: an Ookla Speedtest from the machine the bot runs on |
 | Start banner | Owner command `/smedia`: pick an image or a GIF for `/start` right in the chat. No environment variable |
 | Queue | Files are processed **in the order you sent them** (even a forwarded batch), `/queue`, `/cancel`, live progress with speed / ETA and a Cancel button. Made for **big batches** (100+ files): the bot paces itself to stay under Telegram's flood limits, checks every file after sending it, and sends a **report** when the batch is done (see *Big batches*) |
@@ -58,7 +59,7 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 
 All settings (see `.env.example`): `ADMIN_IDS`, `LOG_CHANNEL`, `MAX_CONCURRENT_JOBS` (1), `MAX_UPLOADS` (1), `MAX_DOWNLOADS` (2), `MAX_FILE_MB` (2000),
 `PROGRESS_INTERVAL` (4), `BOT_DC` (the bot's data center, if you know it), `TDLIB_DIR` (where TDLib keeps its files, `/tmp/tdlib`), `TDLIB_LOG_LEVEL` (1),
-`STREAM_RENAME` (0, experimental) and, for the Database Channel, `DB_CHANNEL`, `COMMUNICATION_CHAT` and `CHANNEL_POST_BOT_ID` (8950016484), `CHECK_UPLOADED` (on), `USERBOT_SESSION` (empty = no userbot) and `TRACK_REPORT` (on).
+`SINGLE_FILE_WAIT` (3), `STREAM_RENAME` (0, experimental) and, for the Database Channel, `DB_CHANNEL`, `COMMUNICATION_CHAT` and `CHANNEL_POST_BOT_ID` (8950016484), `CHECK_UPLOADED` (on), `USERBOT_SESSION` (empty = no userbot) and `TRACK_REPORT` (on).
 The old `START_IMAGE` setting is gone: use `/smedia`. `SESSION_STRING`, `TRANSFER_CONNECTIONS` and `FAST_TRANSFER` belonged to the Telethon
 version and do nothing now (the log says so when one of them is still set).
 
@@ -77,7 +78,7 @@ It is switched off because this way of uploading has only been tried against a s
 
 What streaming does **not** do, because it never has the file to look at (these go the usual way, with no error and no warning):
 
-* a rename with **metadata or Keep Audio / Keep Subtitle** (ffmpeg has to change the file),
+* a rename with **metadata or Keep Audio / Keep Subtitle** (ffmpeg has to change the file), and an **`.mp4`** (it is made an `.mkv`, see *MP4 files become MKV*),
 * **small files** (10 MB or less: nothing to gain), and a file that comes while **the disk is too full** for the two copies,
 * a file whose **video / audio details Telegram does not have** (for example an `.mkv` that was sent as a file while the file type is set to video) and a caption that uses `{duration}` when Telegram does not know the duration,
 * a video with **no thumbnail to reuse**: streaming sends your own thumbnail (or the format's), else the preview Telegram already has for the original file. The usual way cuts a frame out of the file instead, so a video that has neither is not streamed.
@@ -90,7 +91,7 @@ If a stream fails (a connection drops for good, Telegram refuses the parts), the
 |---|---|
 | `/start` `/help` | Main menu / how to use |
 | `/format` `/formats` | Choose **Auto rename** or **Manual rename**, then create, view, edit, copy, share and delete the formats of that kind (12 of each) |
-| `/rename` | Pick a **manual** format, then send **one** file to rename with it. Send `/rename` again for the next file. (The auto format is chosen in the `/start` menu) |
+| `/rename` | Pick a **manual** format, then send **one** file to rename with it. Send `/rename` again for the next file. (The auto format is chosen in the `/start` menu.) A file that comes alone gets a menu with your manual formats, so you can skip `/rename` (see *A file or a picture sent alone*) |
 | `/sequence` `/sort` | Collect files, then get them back in episode order (see below) |
 | `/mode [filename\|caption]` | Where the details are read from |
 | `/removewords a, b` | Words/tags to strip from names (`off` clears) |
@@ -141,7 +142,7 @@ Every file then gets that caption with the variables filled in, and the formatti
 
 `/format` (also `/formats`, or **Formats** in the `/start` menu) offers two choices:
 
-* **🤖 Auto rename**: your 12 auto formats. The one in use renames **every file you send me**.
+* **🤖 Auto rename**: your 12 auto formats. The one in use renames **the files you send me together**, and a single file when you tap **Autorename** on its menu.
 * **✋ Manual rename**: your 12 manual formats. You pick one with `/rename` and it renames **one file**.
 
 Tap a choice to see, create, edit, copy, share and delete the formats of that kind. They are two separate lists: each has its own limit
@@ -157,11 +158,11 @@ takes over; with none, the built-in template `[S{season}E{episode}] {title} [{qu
 `/rename` cannot choose an auto format.
 
 **`/rename`** lists your manual formats. Pick one and send a file: it is renamed with that format. **One file per `/rename`**: send
-`/rename` again and pick a format for the next one. Files you send without `/rename` go through your auto format.
+`/rename` again and pick a format for the next one. Files you send together, without `/rename`, go through your auto format; a file that comes **alone** gets a menu first (see *A file or a picture sent alone*).
 
 **Template, caption and thumbnail are edited here and nowhere else:** open the format and tap **Template**, **Caption** or **Thumbnail**
 (for the thumbnail, then send the photo). The `/start` menu only chooses which auto format is in use, and its **Rename** screen shows that
-format's template. A photo you send on its own is ignored. With no auto format yet, create one (**Auto rename → ➕ New format**).
+format's template. A photo you send gets its own menu (see *A file or a picture sent alone*); it never becomes a thumbnail by itself. With no auto format yet, create one (**Auto rename → ➕ New format**).
 
 **Copy between kinds.** On a format's screen tap **📋 Copy to manual formats** (or **Copy to auto formats**): you get an independent copy,
 thumbnail included, in the other list. A name that is taken there gets `(2)` after it, and that list's limit of 12 applies.
@@ -321,7 +322,10 @@ After you rename an episode **manually**, the bot sends a small report of the re
 > English Subtitles: ✅Yes
 
 A track is in a language by its **language tag** (or, when it has none, by the language named in its title, like `English [Dub]`). **English Subtitles is Yes only for
-a subtitle track that is English** - a file with Spanish or French subtitles, or subtitles that name no language, answers **No**, not Yes. The tracks are
+a subtitle track that is English** - a file with Spanish or French subtitles, or subtitles that name no language, answers **No**, not Yes. A
+**Signs & Songs** track (also written *Signs and Songs*, *Signs/Songs*, *Songs & Signs*, *S&S* ...) does not count as English subtitles either, because it
+only translates the on-screen text and the songs: a file whose only English subtitles are that track answers **No**, and one that has a full English track
+as well answers **Yes**. The tracks are
 read from the file as Telegram holds it: its first 12 MB, or the whole file (up to 700 MB) when the track list is at the end, as in some mp4 files (the
 message then says *this one needs the whole file*). A file that cannot be read gets *I couldn't read the tracks of this file* instead of a wrong **No**.
 Only videos get the report, guest admins never do, and an auto rename does not either. `TRACK_REPORT=off` switches it off (on by default).
@@ -352,6 +356,39 @@ limit of 12 of that kind still applies.
   "Ignored a message from …" notice with the `/addadmin` hint in the log channel. Add a friend with `/addadmin` first.
 * The link shows the format **as it is when opened**, so later edits are included. Deleting the format makes its link stop working;
   copies people already added stay theirs.
+
+### A file or a picture sent alone
+
+You do not have to type `/rename` for one file, nor reply to it to look into it. A forwarded batch comes with only a moment between the files (or as an
+album), so the bot can tell it from **one file** on its own: when a file comes and no other follows within `SINGLE_FILE_WAIT` seconds (3 by default), the
+bot asks what to do with it, as a reply to the file:
+
+* your **manual formats**, one button each: the file is renamed with that format;
+* **🤖 Autorename**: the file is renamed with your auto format (the message names the one in use);
+* **🎧 Tracks · 🔎 Check · ℹ️ MediaInfo · 📡 DC · 🖼 Ethumb**: the same as replying to the file with `/tracks`, `/check`, `/mediainfo`, `/dc` or `/ethumb`.
+  The answer comes as a reply to the file and the menu stays, so you can go on with another tool or with the rename.
+
+Files that come together are renamed with the auto format at once, as always: the second file of a batch settles it, and the batch goes on as long as its
+files come less than `SINGLE_FILE_WAIT` seconds apart. So the **first file of a batch is queued only when the next one arrives** (or after the wait, when it
+turns out to be alone). `SINGLE_FILE_WAIT=0` (or `off`) switches the menu off: every file is renamed at once with the auto format, as before.
+
+The menu keeps nothing on the bot's side (the file's own message is in every button), so it still works after a restart. Two quick taps on the same
+button do it once, a rename button takes the menu away, and files that you pick from their menus are still queued in the order you sent them.
+`/rename`, `/sequence`, `/ethumb` and `/smedia` work as they did: a file that one of them asked for is never held. A picture sent as a file (png, jpg …)
+that comes alone gets the picture menu below; a batch of them is renamed like any files.
+
+**A photo** gets its menu at once (the bot never renames a photo):
+
+* **🖼 Set thumbnail** asks **Autorename** or **Manual rename**, then shows your formats of that kind (the auto format in use is ticked). Tap one and the
+  picture becomes that format's thumbnail.
+* **📐 Size** does what `/size` does: `Dimension Of This Image Is` and the width and height.
+* **↔️ Resize** asks for the new width and height (`720 1080`, `720x1080` also works; 1 to 4096 each) and sends the picture back at exactly that size, as a
+  reply to the picture. **Back** returns to the menu.
+
+What was done is shown in the message and only what is left stays on the buttons: after **Size** you can still **Set thumbnail** or **Resize**, and after
+**Set thumbnail** you can still do **Size** or **Resize**. The picture that **Resize** sends back has one button, **🖼 Set thumbnail**, which works the same
+way for the resized picture. A photo with a command as its caption (like `/size`) goes to that command, and a photo that a format is waiting for as its
+thumbnail, or that `/smedia` asked for, is taken as before.
 
 ### `/sequence` and `/sort`
 
@@ -506,7 +543,7 @@ The same DC is shown beside `Downloading` in the progress message of a rename jo
 (from the first 12 MB, or from the whole file when needed). Send `/ethumb` and then the file, or reply to a file with `/ethumb`.
 It handles one file per command.
 
-`/size` and `/resize` work on a picture you **reply to**:
+`/size` and `/resize` work on a picture you **reply to** (or send the picture and use its **Size** and **Resize** buttons, see *A file or a picture sent alone*):
 
 * **`/size`** answers `Dimension Of This Image Is` and the width and height in pixels, like `1920 x 1080`. A photo, and a picture sent as
   a file, are measured as they are. A video, GIF, sticker or other file with no picture of its own is measured by the largest preview
@@ -535,6 +572,20 @@ it. The bot saves a copy in the database (up to 10 MB), shows you `/start` with 
 can. If Telegram stops accepting the saved file, the copy is uploaded again by itself, so `/start` never loses its picture. Choose
 **Remove** to go back to the plain menu.
 
+### MP4 files become MKV
+
+Whatever you send as an **`.mp4`** comes back as an **`.mkv`**, with the auto rename and with a manual format alike: the new name ends in `.mkv` (`{ext}` is
+`mkv` as well) and the file really is a Matroska file, not an MP4 with another name. The bot downloads the file, **remuxes** it with ffmpeg (every video, audio
+and subtitle track is copied as it is, **nothing is re-encoded**, chapters and titles stay) and uploads that. It is quick, but the file is saved to the disk
+first, so a big `.mp4` is never *streamed* and needs about 2.2 times its size free while it is made. `/check` shows the new name with `.mkv`.
+
+* An MP4 keeps its subtitles: the text subtitles an MP4 holds (`mov_text`) are written as SRT, which is what Matroska uses; closed captions, timecode tracks and a
+  cover picture have no place in an MKV and are left out. Metadata and Keep Audio / Keep Subtitle apply in the same pass, so there is no second copy.
+* A Matroska file that was only **called** `.mp4` is not remuxed: it just gets the `.mkv` name.
+* A file that cannot be made an MKV (it is damaged, or ffmpeg fails, or a track would be lost) **fails** with the reason, like any other failed file; it is never
+  sent as an MP4 under an `.mkv` name. The other video types (`.m4v`, `.mov`, `.avi`, `.webm` ...) keep their extension. Which extension becomes which is the
+  table `OUTPUT_EXTS` in `bot/parser.py`.
+
 ### Keeping and re-ordering tracks
 
 ```
@@ -557,7 +608,7 @@ can. If Telegram stops accepting the saved file, the copy is uploaded again by i
 | Original | Template `[S{season}E{episode}] {title} [{quality}]` |
 |---|---|
 | `[SubsPlease] Tokyo Revengers - 05 (1080p) [ABCD1234].mkv` | `[S01E05] Tokyo Revengers [1080p].mkv` |
-| `Naruto Shippuden S02E14 720p HEVC.mp4` | `[S02E14] Naruto Shippuden [720p].mp4` |
+| `Naruto Shippuden S02E14 720p HEVC.mp4` | `[S02E14] Naruto Shippuden [720p].mkv` (an `.mp4` goes out as an `.mkv`) |
 | `Oppenheimer.2023.1080p.BluRay.x265.mkv` | `Oppenheimer [1080p].mkv` |
 | `1147 - One Piece [Dual] 720p @Anime_X_Universe.mkv` | `[S01E1147] One Piece [720p].mkv` |
 | `[S1-08] Dragon Ball Super Beerus [1080p].mkv` | `[S01E08] Dragon Ball Super Beerus [1080p].mkv` |
@@ -594,7 +645,7 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 
 ## Notes and limits
 
-* Telegram's limit for bot uploads is 2000 MB (`MAX_FILE_MB`). Free Spaces have 50 GB of temporary disk; a file needs up to ~2.2× its size while metadata is being applied.
+* Telegram's limit for bot uploads is 2000 MB (`MAX_FILE_MB`). Free Spaces have 50 GB of temporary disk; a file needs up to ~2.2× its size while metadata is being applied, or while an `.mp4` is being made an `.mkv`.
 * The bot only reacts in private chats (the one exception: with the Database Channel set up, it reads the channel post bot's answers in the communication chat). Unknown users are ignored; the owner sees them in the log channel with a ready `/addadmin <id>` hint.
 * **Log channel (`LOG_CHANNEL`)**: the bot posts *Bot started* when it comes online, the unknown-user notices and **every error**, one message
   each: what it was doing (the message or button press, or the file being renamed), then the full traceback in a Python code block with a copy
@@ -643,6 +694,9 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | *Checking whether this episode is already uploaded…* never turns into a question, or says *the channel post bot did not answer* | The channel post bot has to be the version with the check, running and in the communication chat; `CHECK_UPLOADED=off` skips the check. After the wait (20 s, 150 s) the usual upload question comes by itself |
 | The check says *not uploaded* but the episode is in the channel | The channel post bot decides it from the banner posts (`🎬Title : … Season N`) and the episode number in the post's text or button. Check that the title in the renamed file matches the banner's title and that the season is the one in the banner; see the channel post bot's README |
 | *The userbot could not look for this file…* or *The file was not replaced* | The message names the reason. Usual ones: `USERBOT_SESSION` is not a complete session string (make a new one); the account is not in the Database Channel or lacks **Edit messages of others**; the account never started this bot (`/start`); the same session is used by another program (`AUTH_KEY_DUPLICATED`: make a separate string for this bot) |
+| A file failed with *can't make an MKV of it* | An `.mp4` has to be remuxed to an `.mkv` and that did not work: the reason is in the brackets (the file could not be read, ffmpeg failed, or a track would have been lost). The file is damaged or has a track Matroska cannot hold; send it again, or convert it yourself first. It is never sent as an MP4 under an `.mkv` name |
+| The track report says *English Subtitles: No* for a file that has English subtitles | A track named *Signs & Songs* (only the on-screen text and the songs) does not count; the file needs a full English track. A track counts as English by its language tag, or by the word *English* in its title when it has no tag |
+| A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename** or a manual format. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |
 | No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. Reading starts after the episode is sent, so it can take a moment on a big mp4 |
 | *The upload to the Database Channel failed* | The bot must be an admin of the Database Channel and allowed to post there; the message shows Telegram's reason. **Try again** repeats it |
 | *The channel post bot is down or not responding* | Is it running and in the communication chat? In @BotFather turn on **Bot-to-Bot Communication Mode** for both bots, and check `CHANNEL_POST_BOT_ID`. The episode is already in the Database Channel |

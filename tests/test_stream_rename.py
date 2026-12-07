@@ -360,6 +360,24 @@ async def test_metadata_and_tracks_change_the_file_so_it_is_not_streamed(env):
 
 
 @needs_ffmpeg
+async def test_an_mp4_that_becomes_an_mkv_is_not_streamed(env):
+    """Streaming never reads the file, and the container has to change: such a file is saved, remuxed and uploaded."""
+    message = FakeMessage(name="[SubsPlease] Tokyo Revengers - 05 (1080p).mp4", video=video_attr(), thumbs=preview_sizes(), mime="video/mp4")
+    client, job = await rename(env, message, source="sample.mp4")
+    usual_way(client, job)
+    uploaded = env.tmp / "uploaded.mkv"
+    uploaded.write_bytes(client.uploads[0])
+    assert "matroska" in (await probe(uploaded)).format_name
+
+
+@needs_ffmpeg
+async def test_a_big_mp4_still_named_mp4_is_streamed(env):
+    message = FakeMessage(name="[SubsPlease] Tokyo Revengers - 05 (1080p).mp4", video=video_attr(), thumbs=preview_sizes(), mime="video/mp4")
+    client, job = await rename(env, message, new_name="[S01E05] Tokyo Revengers [1080p].mp4", source="sample.mp4")
+    assert client.relays and transfer.stats.streamed == 1  # (only a name that says .mkv asks for the new container)
+
+
+@needs_ffmpeg
 async def test_streaming_is_off_unless_it_is_switched_on(env):
     for environ in ({"STREAM_RENAME": "0"}, {"STREAM_RENAME": ""}):
         client, job = await rename(env, cfg=env.new_cfg(**environ))

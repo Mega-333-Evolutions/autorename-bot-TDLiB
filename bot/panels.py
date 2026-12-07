@@ -6,6 +6,8 @@ limit because the home banner makes every panel a photo caption.
 """
 from __future__ import annotations
 
+import re
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import richtext
@@ -100,7 +102,7 @@ def home(s: Dict[str, Any], *, owner: bool, auto: Optional[Dict[str, Any]] = Non
     metadata_on = s["metadata_on"] or bool(auto and has_metadata(auto))  # a format with metadata of its own writes it, switch or not
     text = (
         "<b>🏷 Auto Rename Bot</b>\n\n"
-        "Send me a file (document, video or audio) and I'll rename it with your auto format and send it back.\n\n"
+        "Send me files (document, video or audio) and I'll rename them with your auto format and send them back. Send just one file and I'll ask what to do with it.\n\n"
         f"<b>Mode:</b> <code>{s['mode'].upper()}</code> · <b>Type:</b> <code>{s['file_type'].upper()}</code>"
         f" · <b>Metadata:</b> <code>{'ON' if metadata_on else 'OFF'}</code>\n"
         f"<b>Auto format:</b> {_auto_name(auto)}\n"
@@ -212,7 +214,7 @@ def filetype(s: Dict[str, Any]) -> Panel:
 def help_panel() -> Panel:
     text = (
         "<b>How to use</b>\n\n"
-        "1. Send a file — I rename it with your <b>auto format</b> (pick it in the /start menu) and send it back.\n"
+        "1. Send files — I rename them with your <b>auto format</b> (pick it in /start). Send <b>one</b> file and I ask what to do.\n"
         "2. /rename — one file with a <b>manual format</b>: pick one, then send the file.\n"
         "3. /formats — 12 auto and 12 manual formats. A format holds the template, caption, thumbnail and metadata: edit, copy between kinds, share.\n"
         "4. /mode — read details from the file name or the caption.\n"
@@ -220,7 +222,7 @@ def help_panel() -> Panel:
         "6. /filetype — send as document, video or audio.\n"
         "7. /sequence then /sort — put files in episode order.\n"
         "8. /check, /mediainfo, /ethumb, /dc, /speed — inspect files.\n"
-        "9. /size and /resize (reply to a picture) — its dimensions, or a copy at an exact size.\n"
+        "9. Send a picture for Set thumbnail, Size or Resize; or /size and /resize (reply to a picture).\n"
         "10. /queue and /cancel — manage jobs.\n\n"
         f"Template variables: {TEMPLATE_VARIABLES}\n"
         "A [bracket] group is dropped when a variable inside it is empty."
@@ -281,8 +283,8 @@ def formats_home(auto_count: int, manual_count: int, limit: int) -> Panel:
         "<b>🗂 FORMATS</b>\n\n"
         "A format saves its own template, caption, thumbnail, metadata titles and Keep Audio / Keep Subtitle lists "
         f"under a name, like <i>One Piece</i>. You can keep {limit} of each kind:\n\n"
-        "🤖 <b>Auto rename</b> — renames every file you send me. Choose the one in use in the /start menu.\n"
-        "✋ <b>Manual rename</b> — you pick one with /rename, for a single file.\n\n"
+        "🤖 <b>Auto rename</b> — renames the files you send me together (and a single file when you tap Autorename). Choose the one in use in the /start menu.\n"
+        "✋ <b>Manual rename</b> — you pick one with /rename, or from the menu of a single file you send.\n\n"
         "A format can be copied from one kind to the other."
     )
     rows: List[Row] = [[(f"🤖 Auto rename ({auto_count}/{limit})", "fm:l:auto"), (f"✋ Manual rename ({manual_count}/{limit})", "fm:l:manual")]]
@@ -292,9 +294,9 @@ def formats_home(auto_count: int, manual_count: int, limit: int) -> Panel:
 def formats_menu(formats: Sequence[Dict[str, Any]], limit: int, kind: str = "manual", active_id: int = 0) -> Panel:
     """The formats of one kind (``active_id``: the auto format in use)."""
     if kind == "auto":
-        intro = "These rename every file you send me. The one marked ✅ is in use: tap a format to view or edit it."
+        intro = "These rename the files you send me together. The one marked ✅ is in use: tap a format to view or edit it."
     else:
-        intro = "You pick one of these with /rename, for a single file. Tap a format to view or edit it."
+        intro = "You pick one of these with /rename, or from the menu of a single file you send. Tap a format to view or edit it."
     text = f"<b>{KIND_ICONS[kind]} {KIND_LABELS[kind].upper()} FORMATS</b> ({len(formats)}/{limit})\n\n{intro}"
     if not formats:
         text += f"\n\nYou have no {kind} formats yet."
@@ -310,8 +312,8 @@ def auto_menu(formats: Sequence[Dict[str, Any]], active_id: int, limit: int) -> 
     """The /start menu's Auto Format screen: choose the auto format that renames your files."""
     text = (
         "<b>🤖 AUTO RENAME FORMAT</b>\n\n"
-        "Every file you send me is renamed with the format marked ✅. Tap another one to use it instead.\n"
-        "For a single file with a manual format, use /rename."
+        "The files you send me together are renamed with the format marked ✅. Tap another one to use it instead.\n"
+        "A single file you send asks what to do with it: tap Autorename, or a manual format (or use /rename)."
     )
     if not formats:
         text += (
@@ -364,7 +366,7 @@ def format_view(fmt: Dict[str, Any], *, share_inline: bool = False, active: bool
     if kind == "manual":
         lines += ["", "Use it with /rename. Mode, file type and the rest come from your normal settings."]
     elif active:
-        lines += ["", "✅ In use: every file you send is renamed with it."]
+        lines += ["", "✅ In use: the files you send together are renamed with it."]
     else:
         lines += ["", "Not in use. Tap Use for auto rename to rename your files with it."]
     if kind == "auto" and not has_metadata(fmt):
@@ -523,6 +525,113 @@ def track_report_text(name: str, flags: Optional[Tuple[bool, bool, bool]]) -> st
         return head + "\nI couldn't read the tracks of this file."
     labels = ("English Audio", "Japanese Audio", "English Subtitles")
     return head + "\n\n" + "\n".join(f"{label}: {'✅Yes' if has else '❌No'}" for label, has in zip(labels, flags))
+
+
+# ---------------------------------------------------------------------------
+# a file or a picture that came alone: what to do with it
+# ---------------------------------------------------------------------------
+
+ONE_PREFIX = "one"  # one:<id of the file's message>:<f:<format id> | a | t | c | i | d | e>
+IMAGE_PREFIX = "im"  # im:<id of the picture's message>:<action>:<what is done so far>[:<argument>]
+_PICTURE_STATE = re.compile(r"(?:s(\d{1,6})x(\d{1,6}))?(?:t(\d{1,12}))?(r)?")
+
+
+def file_menu(name: str, size: str, manual: Sequence[Dict[str, Any]], auto: Optional[Dict[str, Any]], file_id: int) -> Panel:
+    """What to do with a file that was sent alone: rename it with a manual format or the auto format, or look into it.
+
+    ``file_id`` is the id of the file's message: the buttons carry it, so the menu needs no memory on the bot's side."""
+    head = f"{ONE_PREFIX}:{file_id}"
+    text = (
+        f"📄 <b>What should I do with this file?</b>\n<code>{esc(clip(name, 100))}</code> · {esc(size)}\n\n"
+        + ("✋ <b>Manual rename</b>: tap one of your formats.\n" if manual else "✋ <b>Manual rename</b>: you have no manual formats yet (see /formats).\n")
+        + (f"🤖 <b>Autorename</b>: renames it with <b>{esc(clip(auto['name'], 30))}</b>." if auto else "🤖 <b>Autorename</b>: renames it with the default template.")
+    )
+    rows = _format_buttons(manual, f"{head}:f")
+    rows.append([("🤖 Autorename", f"{head}:a")])
+    rows.append([("🎧 Tracks", f"{head}:t"), ("🔎 Check", f"{head}:c"), ("ℹ️ MediaInfo", f"{head}:i")])
+    rows.append([("📡 DC", f"{head}:d"), ("🖼 Ethumb", f"{head}:e")])
+    rows.append([("✖ Close", "x:close")])
+    return text, rows
+
+
+@dataclass(frozen=True)
+class Picture:
+    """What was done with a picture so far.  It rides in the data of the buttons, so a picture menu needs no memory on the bot's side."""
+
+    size: Optional[Tuple[int, int]] = None  # what Size read: width and height
+    thumb: int = 0  # the id of the format whose thumbnail it was made
+    resized: bool = False  # it is the answer to Resize: its thumbnail is all that is left to do with it
+
+    @property
+    def code(self) -> str:
+        done = (f"s{self.size[0]}x{self.size[1]}" if self.size else "") + (f"t{self.thumb}" if self.thumb else "") + ("r" if self.resized else "")
+        return done or "-"
+
+    @classmethod
+    def parse(cls, code: str) -> "Picture":
+        found = _PICTURE_STATE.fullmatch("" if code == "-" else code)
+        if found is None:
+            return cls()
+        return cls(size=(int(found.group(1)), int(found.group(2))) if found.group(1) else None, thumb=int(found.group(3) or 0),
+                   resized=bool(found.group(4)))
+
+
+def image_menu(target: int, picture: Picture, format_name: str = "") -> Panel:
+    """What to do with a picture that was sent alone: Set thumbnail, Size, Resize.  What is done is shown and no longer offered:
+    Size once it was read, Set thumbnail once it was set, and neither Size nor Resize for a picture that Resize made.
+
+    ``target`` is the id of the picture's message; ``format_name`` is the format that has its thumbnail (when there is one)."""
+    head = f"{IMAGE_PREFIX}:{target}"
+    code = picture.code
+    done: List[str] = []
+    if picture.size:
+        done.append(f"Dimension Of This Image Is\n<code>{picture.size[0]} x {picture.size[1]}</code>")
+    if picture.thumb:
+        done.append(f"✅ Thumbnail saved for <b>{esc(clip(format_name, 30))}</b>." if format_name else "✅ Thumbnail saved.")
+    text = "\n\n".join(done) or "🖼 <b>What should I do with this picture?</b>"
+    row: Row = []
+    if not picture.thumb:
+        row.append(("🖼 Set thumbnail", f"{head}:t:{code}"))
+    if not picture.resized:
+        if not picture.size:
+            row.append(("📐 Size", f"{head}:s:{code}"))
+        row.append(("↔️ Resize", f"{head}:r:{code}"))
+    return text, ([row] if row else []) + [[("✖ Close", "x:close")]]
+
+
+def resized_buttons() -> List[Row]:
+    """The buttons under a picture that Resize made.  They say ``0`` for the picture: it is the message they are on."""
+    return [[("🖼 Set thumbnail", f"{IMAGE_PREFIX}:0:t:{Picture(resized=True).code}")]]
+
+
+def thumb_kind_menu(target: int, picture: Picture) -> Panel:
+    """Set thumbnail, step one: the thumbnail of an auto format or of a manual one?"""
+    head = f"{IMAGE_PREFIX}:{target}"
+    text = "🖼 <b>Set thumbnail</b>\n\nWhich kind of format should have this picture as its thumbnail?"
+    last: Row = [] if picture.resized else [("◀ Back", f"{head}:b:{picture.code}")]
+    return text, [[("🤖 Autorename", f"{head}:k:{picture.code}:auto"), ("✋ Manual rename", f"{head}:k:{picture.code}:manual")],
+                  last + [("✖ Close", "x:close")]]
+
+
+def thumb_format_menu(target: int, picture: Picture, kind: str, formats: Sequence[Dict[str, Any]], active_id: int = 0) -> Panel:
+    """Set thumbnail, step two: the formats of that kind (the auto format in use is ticked).  Tapping one gives it the picture."""
+    head = f"{IMAGE_PREFIX}:{target}"
+    label = "🤖 Autorename" if kind == "auto" else "✋ Manual rename"
+    if formats:
+        text = f"🖼 <b>Set thumbnail</b> · {label}\n\nChoose the format that gets this picture as its thumbnail." + (
+            "\nThe one marked ✅ is in use." if active_id else "")
+    else:
+        text = f"🖼 <b>Set thumbnail</b> · {label}\n\nYou have no {kind} formats yet. Create one in /formats, then send the picture again."
+    rows = _format_buttons(formats, f"{head}:f:{picture.code}", active_id)
+    return text, rows + [[("◀ Back", f"{head}:t:{picture.code}"), ("✖ Close", "x:close")]]
+
+
+def resize_prompt(target: int, picture: Picture, max_side: int) -> Panel:
+    text = (
+        "↔️ <b>Resize</b>\n\nSend me the new width and height in pixels, like <code>720 1080</code> "
+        f"(each from 1 to {max_side}). The picture is stretched to exactly that size."
+    )
+    return text, [[("◀ Back", f"{IMAGE_PREFIX}:{target}:b:{picture.code}")]]
 
 
 def ethumb_prompt(minutes: int) -> Panel:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
 import html
 import io
 import json
@@ -83,6 +84,7 @@ PANEL_NAMES = {"home", "rename", "meta", "tool", "ftype", "help", "admin", "form
 QUEUE_SETTLE = 1.5  # seconds an idle worker waits so files sent together are queued in message order
 SORT_ASK_DELAY = 4.0  # seconds a user's queue has to stay empty before the bot asks whether to sort the files it renamed
 SORT_ASK_MIN = 2  # fewer renamed files than this have nothing to be put in order with: no question
+ONE_FILE_ACTIONS = {"t", "c", "i", "d", "e"}  # what the menu of a lone file can do besides renaming it: tracks, check, mediainfo, dc, ethumb
 ONE_FILE_WAIT = 600  # seconds the bot waits for the file after /rename (or /ethumb ...) before forgetting about it
 ONE_SHOT_GRACE = 8  # seconds after a one-file command during which further files get a hint, not an auto-rename
 ONE_SHOT_TAKES = {  # what each one-file command consumes; further files of that kind sent right after it are skipped
@@ -130,6 +132,8 @@ class Pending:
     expires: float
     fid: int = 0  # the saved format a "fmt:*" prompt is about (0 = one that is being created)
     fmt_kind: str = ""  # the kind (auto | manual) of the format that is being created
+    ref: int = 0  # the message an "img:*" prompt is about: the picture that is to be resized
+    state: str = ""  # what was done with that picture so far (see panels.Picture)
 
 
 @dataclass
@@ -141,6 +145,15 @@ class Mode:
     expires: float
     data: Any = None
     dropped: str = ""  # a note about what starting this mode threw away, for the reply that announces it
+
+
+class FileEvent(events.MessageEvent):
+    """A file's own message as an event, for what is done with it from a menu: what the bot says comes as a reply to the file, and its id
+    is the file's, so files chosen one after the other are renamed in the order they were sent."""
+
+    async def respond(self, message: Optional[str] = None, **kwargs: Any) -> Any:
+        kwargs.setdefault("reply_to", self.message.id)
+        return await self._send(message, kwargs)
 
 
 def cmd_pattern(name: str) -> "re.Pattern[str]":
@@ -249,6 +262,9 @@ class App:
         self._sort_tickets = 0  # counts the questions, so the buttons of an old one are told from the current one's
         self._sort_waiting: Dict[int, int] = {}  # user -> the latest time their queue ran empty; only the wait that began then asks
         self._intake: Dict[int, int] = {}  # user -> files being queued right now (not in the queue yet)
+        self._lone: Dict[int, Tuple[Any, "asyncio.Future[Any]"]] = {}  # user -> the file that waits to see whether more come, and its timer
+        self._batch_until: Dict[int, float] = {}  # user -> until when (time.monotonic) a file that arrives belongs to a batch under way
+        self._doing: Set[Tuple[int, int, str]] = set()  # (chat, file, what) of the menu buttons being worked on, so a second tap is ignored
         self._notes: Dict[int, List[Note]] = {}  # user -> the text messages they sent lately (the sort can put them among the files)
         self._outcomes: Dict[int, List[Outcome]] = {}  # user -> how their files ended since the last report on a batch
         self.renamer.on_renamed = self._sort_noted
@@ -756,7 +772,7 @@ class App:
         await self._reply(event, f"✅ Renamed files will go to <code>{cid}</code>." if cid else "✅ Renamed files will come back to this chat.")
 
     async def on_photo(self, event: Any) -> None:
-        """A photo is taken only when a format is waiting for its thumbnail (or /smedia for its picture); any other one is ignored."""
+        """A photo is taken when a format is waiting for its thumbnail (or /smedia for its picture); any other one gets the picture menu."""
         uid = event.sender_id
         p = self.pending.get(uid)
         if not (p is not None and p.kind == "fmt:thumb" and p.expires >= time.time()):
@@ -765,6 +781,8 @@ class App:
             hint = self._extra_file_hint(uid, "photo")
             if hint:
                 await self._reply(event, hint)
+            elif hint is None and not (event.raw_text or "").startswith("/"):  # (a photo with a command as its caption is not a plain picture)
+                await self._picture_menu(event)
             return
         raw = await event.download_media(bytes)
         if not raw:
@@ -821,7 +839,73 @@ class App:
             if hint:
                 await self._reply(event, hint)
             return
-        await self.enqueue(event, event.message, fmt=await self.db.get_auto_format(uid))  # None: no auto format, the defaults
+        await self._plain_file(event)
+
+    async def _auto_rename(self, event: Any) -> None:
+        """Queue the file of ``event`` for the auto rename (no auto format: the defaults)."""
+        await self.enqueue(event, event.message, fmt=await self.db.get_auto_format(event.sender_id))
+
+    async def _plain_file(self, event: Any) -> None:
+        """A file nothing asked for.  Files that come together (a forwarded batch) are renamed with the auto format; a file that comes
+        alone gets a menu of what to do with it.  Which of the two it is shows only after ``SINGLE_FILE_WAIT`` seconds without another
+        file, so the first file of a possible batch waits for that long.  Nothing awaits between taking the waiting file and putting
+        this one in its place, so of several files that arrive together none is lost or taken twice."""
+        wait = self.cfg.single_file_wait
+        if wait <= 0:
+            await self._auto_rename(event)
+            return
+        uid = event.sender_id
+        now = time.monotonic()
+        held = self._lone.pop(uid, None)
+        if held is not None:
+            held[1].cancel()
+        if held is not None or self._batch_until.get(uid, 0.0) > now or getattr(event.message, "grouped_id", None):
+            self._batch_until[uid] = now + wait  # a batch goes on while its files come less than ``wait`` seconds apart
+            if held is not None:
+                try:
+                    await self._auto_rename(held[0])
+                except Exception:  # noqa: BLE001 - this file has its own turn below, and the guard answers for that one
+                    log.exception("Error queueing the first file of a batch:")
+                    await self._tell_failed(held[0])
+            await self._auto_rename(event)
+            return
+        self._lone[uid] = (event, self._spawn(self._menu_when_alone(uid, event, wait)))
+
+    async def _menu_when_alone(self, uid: int, event: Any, wait: float) -> None:
+        """The file has been alone for ``wait`` seconds: it is a single one, so it gets its menu (a picture its own)."""
+        await asyncio.sleep(wait)
+        held = self._lone.get(uid)
+        if held is None or held[0] is not event:
+            return
+        del self._lone[uid]
+        try:
+            await (self._picture_menu if is_image(event.message) else self._file_menu)(event)
+        except Exception:  # noqa: BLE001
+            log.exception("Error showing the menu of a single file:")
+            await self._tell_failed(event)
+
+    @staticmethod
+    async def _tell_failed(event: Any) -> None:
+        try:
+            await event.reply("⚠️ Something went wrong. Please try again.")
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def _file_menu_panel(self, uid: int, msg: Any) -> panels.Panel:
+        return panels.file_menu(
+            original_name_of(msg), human_size(int(msg.file.size or 0)), await self.db.list_formats(uid, "manual"),
+            await self.db.get_auto_format(uid), msg.id,
+        )
+
+    async def _file_menu(self, event: Any) -> None:
+        """What to do with the file that was sent alone: the manual formats, Autorename, and the tools (tracks, check, ...)."""
+        text, rows = await self._file_menu_panel(event.sender_id, event.message)
+        await event.reply(text, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False)
+
+    async def _picture_menu(self, event: Any) -> None:
+        """What to do with a picture that was sent: Set thumbnail, Size, Resize."""
+        text, rows = panels.image_menu(event.message.id, panels.Picture())
+        await event.reply(text, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False)
 
     async def _media_rename(self, event: Any, mode: Mode) -> None:
         fmt = await self.db.get_format(event.sender_id, mode.data["fid"])
@@ -1311,6 +1395,9 @@ class App:
         if reply is None or not is_renameable(reply):
             await self._reply(event, "Reply to a file with /check to see the details I can read from its name and caption.")
             return
+        await self._show_check(event, reply)
+
+    async def _show_check(self, event: Any, reply: Any) -> None:
         s = await self.db.get_settings(event.sender_id)
         auto = await self.db.get_auto_format(event.sender_id) or default_auto_format()
         name = original_name_of(reply)
@@ -1328,6 +1415,9 @@ class App:
         if reply is None or not reply.media:
             await self._reply(event, "Reply to a file, video or picture with /dc to see which data center it is stored on.")
             return
+        await self._show_dc(event, reply)
+
+    async def _show_dc(self, event: Any, reply: Any) -> None:
         dc_id = datacenter.of_message(reply)
         if dc_id is None:
             await self._reply(event, "❌ There's no file in that.")
@@ -1369,6 +1459,9 @@ class App:
         if reply is None or not is_renameable(reply):
             await self._reply(event, "Reply to a video or audio file with /tracks to list its audio and subtitle tracks.")
             return
+        await self._show_tracks(event, reply)
+
+    async def _show_tracks(self, event: Any, reply: Any) -> None:
         status = await self._reply(event, "🔎 Reading the tracks…")
 
         async def read(path: Path) -> Optional[media.MediaInfo]:
@@ -1405,6 +1498,9 @@ class App:
         if getattr(target, "document", None) is None:
             await self._reply(event, "Reply to a file or video with /mediainfo and I'll put everything MediaInfo can read from it on a Telegraph page.")
             return
+        await self._show_mediainfo(event, target, own)
+
+    async def _show_mediainfo(self, event: Any, target: Any, own: bool) -> None:
         status = await self._reply(event, "🔎 Reading the file…")
         try:
             await self._mediainfo(event, target, own, status)
@@ -1544,6 +1640,28 @@ class App:
         await asyncio.sleep(seconds)
         await self._delete_quietly(chat_id, msg_id)
 
+    async def _dimensions_of(self, msg: Any) -> Tuple[Optional[Tuple[int, int]], str]:
+        """``((width, height), "")`` of the picture in a message, or ``(None, why there is none)``."""
+        raw, why = await self._picture_of(msg)
+        if raw is None:
+            return None, why
+        try:
+            return await asyncio.to_thread(media.image_size, raw), ""
+        except Exception:  # noqa: BLE001
+            return None, "❌ I couldn't read that image."
+
+    async def _resized_of(self, msg: Any, width: int, height: int) -> Tuple[Optional[bytes], str]:
+        """The picture in a message at exactly ``width`` x ``height`` pixels (a PNG), or ``(None, why not)``."""
+        raw, why = await self._picture_of(msg)
+        if raw is None:
+            return None, why
+        try:
+            return await asyncio.to_thread(media.resize_exact, raw, width, height), ""
+        except media.ImageTooBig:
+            return None, "❌ That picture has too many pixels for me to resize."
+        except Exception:  # noqa: BLE001
+            return None, "❌ I couldn't read that image."
+
     async def cmd_size(self, event: Any) -> None:
         """Reply to a picture (or to anything with a preview) with /size: how many pixels wide and high it is."""
         reply = await event.get_reply_message()
@@ -1551,16 +1669,11 @@ class App:
             await self._reply(event, "Reply to a picture or other media with /size to get its dimensions.")
             return
         status = await self._reply(event, "⏳ Processing…")
-        raw, why = await self._picture_of(reply)
-        if raw is None:
+        dimensions, why = await self._dimensions_of(reply)
+        if dimensions is None:
             await self.client.edit_message(status, why, parse_mode="html")
             return
-        try:
-            width, height = await asyncio.to_thread(media.image_size, raw)
-        except Exception:  # noqa: BLE001
-            await self.client.edit_message(status, "❌ I couldn't read that image.", parse_mode="html")
-            return
-        await self.client.edit_message(status, f"Dimension Of This Image Is\n<code>{width} x {height}</code>", parse_mode="html")
+        await self.client.edit_message(status, f"Dimension Of This Image Is\n<code>{dimensions[0]} x {dimensions[1]}</code>", parse_mode="html")
 
     async def cmd_resize(self, event: Any) -> None:
         """Reply to a picture with ``/resize 720 1080``: it comes back at exactly that many pixels wide and high (its shape is not kept)."""
@@ -1578,17 +1691,9 @@ class App:
             await self._reply(event, f"❌ Each side can be 1 to {RESIZE_MAX_SIDE} pixels, like <code>/resize 720 1080</code>.")
             return
         status = await self._reply(event, "⏳ Processing…")
-        raw, why = await self._picture_of(reply)
-        if raw is None:
+        data, why = await self._resized_of(reply, width, height)
+        if data is None:
             await self.client.edit_message(status, why, parse_mode="html")
-            return
-        try:
-            data = await asyncio.to_thread(media.resize_exact, raw, width, height)
-        except media.ImageTooBig:
-            await self.client.edit_message(status, "❌ That picture has too many pixels for me to resize.", parse_mode="html")
-            return
-        except Exception:  # noqa: BLE001
-            await self.client.edit_message(status, "❌ I couldn't read that image.", parse_mode="html")
             return
         bio = io.BytesIO(data)
         bio.name = "resized.png"
@@ -1872,6 +1977,9 @@ class App:
         if p.kind.startswith("fmt:"):
             await self._on_format_text(event, p)
             return
+        if p.kind == "img:resize":
+            await self._on_resize_text(event, p)
+            return
         ok, msg = await apply_setting(self.db, uid, p.kind, event.raw_text)
         if not ok:
             await self._reply(event, msg + "\n\nTry again, or tap Cancel.")
@@ -1930,6 +2038,14 @@ class App:
 
         if head == "rn":
             await self._cb_rename(event, uid, parts)
+            return
+
+        if head == panels.ONE_PREFIX:
+            await self._cb_one(event, uid, parts)
+            return
+
+        if head == panels.IMAGE_PREFIX:
+            await self._cb_image(event, uid, parts)
             return
 
         if head == DBFLOW_PREFIX:
@@ -2416,6 +2532,195 @@ class App:
             await event.answer()
         else:
             await event.answer()
+
+    # ------------------------------------------------ the menus of a lone file and a lone picture
+    async def _cb_one(self, event: Any, uid: int, parts: List[str]) -> None:
+        """``one:<id of the file's message>:<action>[:<format id>]``: a button of the menu of a lone file (see ``panels.file_menu``)."""
+        action = parts[2] if len(parts) > 2 else ""
+        if not (len(parts) > 2 and parts[1].isdigit() and (
+            action in ONE_FILE_ACTIONS or action == "a" or (action == "f" and len(parts) == 4 and parts[3].isdigit())
+        )):
+            await event.answer()
+            return
+        self.pending.pop(uid, None)  # leaving a prompt open by tapping something else abandons it
+        file_id = int(parts[1])
+        msg = await self.client.get_messages(event.chat_id, ids=file_id)
+        if msg is None or not is_renameable(msg):
+            await event.answer("I can't find that file any more.", alert=True)
+            await self._remove_message(event)
+            return
+        key = (event.chat_id, file_id, "rename" if action in ("a", "f") else action)
+        if key in self._doing:  # tapped twice: once is enough
+            await event.answer("Already working on it…")
+            return
+        self._doing.add(key)
+        try:
+            await self._one_action(event, uid, msg, action, parts[3] if action == "f" else "")
+        finally:
+            self._doing.discard(key)
+
+    async def _one_action(self, event: Any, uid: int, msg: Any, action: str, fid: str) -> None:
+        file_event = FileEvent(self.client, msg)  # what the bot says goes to the file, as a reply
+        if action in ("a", "f"):
+            if action == "f":
+                fmt = await self.db.get_format(uid, int(fid))
+                if fmt is None or fmt["kind"] != "manual":  # deleted since the menu was made: the menu is made again
+                    text, rows = await self._file_menu_panel(uid, msg)
+                    await self._edit_panel(event, text, rows)
+                    await event.answer("That format no longer exists.", alert=True)
+                    return
+            else:
+                fmt = await self.db.get_auto_format(uid)
+            await event.answer(f"Format: {clip(fmt['name'], 40)}" if fmt else "Autorename")
+            await self.enqueue(file_event, msg, fmt=fmt)
+            await self._remove_message(event)  # the menu has done its job
+            return
+        await event.answer()
+        if action == "t":
+            await self._show_tracks(file_event, msg)
+        elif action == "c":
+            await self._show_check(file_event, msg)
+        elif action == "i":
+            await self._show_mediainfo(file_event, msg, False)
+        elif action == "d":
+            await self._show_dc(file_event, msg)
+        else:
+            await self._send_thumbnail(file_event, msg)
+
+    async def _picture_panel(self, uid: int, target: int, picture: panels.Picture) -> panels.Panel:
+        fmt = await self.db.get_format(uid, picture.thumb) if picture.thumb else None
+        return panels.image_menu(target, picture, fmt["name"] if fmt else "")
+
+    async def _thumbnail_from(self, msg: Any) -> Tuple[Optional[bytes], str]:
+        """The picture in a message made ready to be a format's thumbnail (a small JPEG), or ``(None, why not)``."""
+        raw, why = await self._picture_of(msg)
+        if raw is None:
+            return None, why
+        try:
+            return await asyncio.to_thread(media.prepare_thumb, raw), ""
+        except Exception:  # noqa: BLE001
+            return None, "❌ I couldn't read that image."
+
+    async def _cb_image(self, event: Any, uid: int, parts: List[str]) -> None:
+        """``im:<id of the picture's message>:<action>:<what is done so far>[:<argument>]``: a button of the picture menu (see
+        ``panels.image_menu``).  The id is 0 on the picture that Resize made: it is the message the button is on."""
+        action = parts[2] if len(parts) > 2 else ""
+        arg = parts[4] if len(parts) > 4 else ""
+        if not (len(parts) > 3 and parts[1].isdigit() and action in ("t", "s", "r", "b", "k", "f")
+                and (action != "k" or arg in ("auto", "manual")) and (action != "f" or arg.isdigit())):
+            await event.answer()
+            return
+        on_picture = parts[1] == "0"
+        if on_picture and action != "t":  # a picture that Resize made only has Set thumbnail
+            await event.answer()
+            return
+        target = event.message_id if on_picture else int(parts[1])
+        picture = panels.Picture.parse(parts[3])
+        self.pending.pop(uid, None)  # leaving a prompt open by tapping something else abandons it
+
+        if action in ("t", "b"):
+            if action == "b":
+                text, rows = await self._picture_panel(uid, target, picture)
+            else:
+                text, rows = panels.thumb_kind_menu(target, picture)
+            if on_picture:  # a picture has no text to change: the question is asked below it
+                await self.client.send_message(
+                    event.chat_id, text, reply_to=target, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False
+                )
+            else:
+                await self._edit_panel(event, text, rows)
+            await event.answer()
+            return
+
+        if action == "k":
+            formats = await self.db.list_formats(uid, arg)
+            active = await self.db.get_auto_format(uid) if arg == "auto" else None
+            text, rows = panels.thumb_format_menu(target, picture, arg, formats, active["id"] if active else 0)
+            await self._edit_panel(event, text, rows)
+            await event.answer()
+            return
+
+        if action == "r":
+            self.pending[uid] = Pending(
+                kind="img:resize", chat_id=event.chat_id, msg_id=event.message_id, back="", is_photo=False,
+                expires=time.time() + self.PENDING_TTL, ref=target, state=picture.code,
+            )
+            text, rows = panels.resize_prompt(target, picture, RESIZE_MAX_SIDE)
+            await self._edit_panel(event, text, rows)
+            await event.answer()
+            return
+
+        msg = await self.client.get_messages(event.chat_id, ids=target)
+        if msg is None:
+            await event.answer("I can't find that picture any more.", alert=True)
+            await self._remove_message(event)
+            return
+        if action == "s":
+            await event.answer()
+            dimensions, why = await self._dimensions_of(msg)
+            if dimensions is not None:
+                picture = dataclasses.replace(picture, size=dimensions)
+            text, rows = await self._picture_panel(uid, target, picture)
+            await self._edit_panel(event, text if dimensions is not None else f"{why}\n\n{text}", rows)
+            return
+
+        # "f": the picture becomes the thumbnail of the format that was chosen
+        fid = int(arg)
+        fmt = await self.db.get_format(uid, fid)
+        if fmt is None:
+            text, rows = panels.thumb_kind_menu(target, picture)
+            await self._edit_panel(event, text, rows)
+            await event.answer("That format no longer exists.", alert=True)
+            return
+        await event.answer()
+        thumb, why = await self._thumbnail_from(msg)
+        if thumb is None or not await self.db.set_format_thumb(uid, fid, thumb):
+            problem = why or "⚠️ That format no longer exists."
+            await self._edit_panel(event, problem, [[("◀ Back", f"{panels.IMAGE_PREFIX}:{target}:t:{picture.code}"), ("✖ Close", "x:close")]])
+            return
+        text, rows = panels.image_menu(target, dataclasses.replace(picture, thumb=fid), fmt["name"])
+        await self._edit_panel(event, text, rows)
+
+    async def _on_resize_text(self, event: Any, p: Pending) -> None:
+        """The answer to the Resize question of the picture menu: the new width and height.  The picture comes back below the picture
+        it was made from, with the Set thumbnail button; the question is taken away."""
+        uid = event.sender_id
+        found = re.fullmatch(r"\s*([0-9]{1,6})(?:\s*[x×*,]\s*|\s+)([0-9]{1,6})\s*", event.raw_text or "", re.IGNORECASE)
+        if found is None:
+            await self._reply(event, "Send the new width and height, like <code>720 1080</code>, or tap Back.")
+            return
+        width, height = int(found.group(1)), int(found.group(2))
+        if not (1 <= width <= RESIZE_MAX_SIDE and 1 <= height <= RESIZE_MAX_SIDE):
+            await self._reply(event, f"❌ Each side can be 1 to {RESIZE_MAX_SIDE} pixels, like <code>720 1080</code>.")
+            return
+        self.pending.pop(uid, None)
+        try:
+            await event.delete()  # what was typed does not stay in the chat
+        except Exception:  # noqa: BLE001
+            pass
+        msg = await self.client.get_messages(p.chat_id, ids=p.ref)
+        if msg is None:
+            await self.client.edit_message(p.chat_id, p.msg_id, "❌ I can't find that picture any more.", parse_mode="html")
+            return
+        await self.client.edit_message(p.chat_id, p.msg_id, "⏳ Processing…", parse_mode="html")
+        data, why = await self._resized_of(msg, width, height)
+        problem = why
+        if data is not None:
+            bio = io.BytesIO(data)
+            bio.name = "resized.png"
+            try:  # as a photo when Telegram keeps it as it is, otherwise as a file, so the size stays exact
+                await self.client.send_file(
+                    p.chat_id, bio, reply_to=p.ref, force_document=not fits_as_photo(width, height, len(data)),
+                    buttons=panels.to_buttons(panels.resized_buttons()),
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("could not send the resized picture")
+                problem = "❌ Telegram wouldn't take the resized picture."
+            else:
+                await self._delete_quietly(p.chat_id, p.msg_id)
+                return
+        text, rows = await self._picture_panel(uid, p.ref, panels.Picture.parse(p.state))  # it did not work: the menu is back, with the reason
+        await self.client.edit_message(p.chat_id, p.msg_id, f"{problem}\n\n{text}", buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False)
 
     # ------------------------------------------------------------ /sequence buttons
     async def _cb_sequence(self, event: Any, uid: int, parts: List[str]) -> None:

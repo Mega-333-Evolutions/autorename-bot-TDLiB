@@ -7,6 +7,7 @@ from bot.parser import (
     finalize_name,
     build_values,
     missing_variables,
+    output_ext,
     padded_episode,
     parse_caption,
     parse_info,
@@ -232,17 +233,55 @@ def test_compute_new_name_missing_everything_falls_back_to_original():
     name, _ = compute_new_name(
         template="[S{season}E{episode}]",
         mode="filename",
-        original_name="holiday video.mp4",
-        original_ext=".mp4",
+        original_name="holiday video.avi",
+        original_ext=".avi",
     )
-    assert name == "holiday video.mp4"
+    assert name == "holiday video.avi"
 
 
 def test_compute_new_name_uses_original_ext_when_name_has_none():
     name, _ = compute_new_name(
-        template="{title}", mode="filename", original_name="Movie", original_ext=".mp4"
+        template="{title}", mode="filename", original_name="Movie", original_ext=".avi"
     )
-    assert name == "Movie.mp4"
+    assert name == "Movie.avi"
+
+
+# an episode sent as an MP4 goes out as an MKV
+@pytest.mark.parametrize("original, expected", [
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).mp4", "[S01E05] Tokyo Revengers [1080p].mkv"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).MP4", "[S01E05] Tokyo Revengers [1080p].mkv"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).Mp4", "[S01E05] Tokyo Revengers [1080p].mkv"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).mkv", "[S01E05] Tokyo Revengers [1080p].mkv"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).avi", "[S01E05] Tokyo Revengers [1080p].avi"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).webm", "[S01E05] Tokyo Revengers [1080p].webm"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).m4v", "[S01E05] Tokyo Revengers [1080p].m4v"),
+    ("[SubsPlease] Tokyo Revengers - 05 (1080p).mov", "[S01E05] Tokyo Revengers [1080p].mov"),
+])
+def test_an_mp4_is_named_as_an_mkv(original, expected):
+    name, _ = compute_new_name(
+        template=DEFAULT_TEMPLATE, mode="filename", original_name=original, original_ext=split_ext(original)[1]
+    )
+    assert name == expected
+
+
+def test_a_file_without_an_extension_in_its_name_but_known_to_be_an_mp4_is_named_as_an_mkv():
+    name, _ = compute_new_name(template="{title}", mode="filename", original_name="Movie", original_ext=".MP4")
+    assert name == "Movie.mkv"
+
+
+def test_the_ext_variable_of_an_mp4_is_mkv():
+    name, _ = compute_new_name(template="{title} {ext}", mode="filename", original_name="Movie.mp4", original_ext=".mp4")
+    assert name == "Movie mkv.mkv"
+    name, _ = compute_new_name(template="{title}.{ext}", mode="filename", original_name="Movie.mp4", original_ext=".mp4")
+    assert name == "Movie.mkv"
+
+
+@pytest.mark.parametrize("ext, expected", [
+    (".mp4", ".mkv"), (".MP4", ".mkv"), (".mkv", ".mkv"), (".avi", ".avi"), (".m4v", ".m4v"), (".mov", ".mov"), (".webm", ".webm"),
+    (".mp3", ".mp3"), (".srt", ".srt"), ("", ""),
+])
+def test_output_ext(ext, expected):
+    assert output_ext(ext) == expected
 
 
 def test_finalize_truncates_by_bytes_and_keeps_ext():

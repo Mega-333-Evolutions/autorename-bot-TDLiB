@@ -282,13 +282,24 @@ def resolve_tokens(streams: Sequence[Stream], tokens: Sequence[str]) -> List[Str
     return chosen
 
 
+# "Signs & Songs", "Signs and Songs", "Signs/Songs", "Sign + Song", "Songs & Signs", "S&S" ...: the track that only subtitles the on-screen text and the songs
+_LINK = r"(?:(?:&|and|n|\+|/|\\|,)\s*)?"
+_SIGNS_SONGS = re.compile(rf"\b(?:signs?\s*{_LINK}songs?|songs?\s*{_LINK}signs?|s\s*&\s*s)\b", re.IGNORECASE)
+
+
+def is_signs_songs(stream: Stream) -> bool:
+    """Is this the "Signs & Songs" subtitle track (only the on-screen text and the songs are translated, not the speech)?"""
+    return bool(_SIGNS_SONGS.search(stream.title or ""))
+
+
 def track_flags(info: MediaInfo) -> Tuple[bool, bool, bool]:
     """``(English audio, Japanese audio, English subtitles)``: does the file have them?  A track is in a language by its language tag, or -
-    when it has none - by the name in its title ("English [Dub]").  Subtitles in other languages do not make English ones."""
+    when it has none - by the name in its title ("English [Dub]").  Subtitles in other languages do not make English ones, and neither
+    does a "Signs & Songs" track: it holds only the on-screen text and the songs, not the dialogue."""
     return (
         any(_matches_language(s, "english") for s in info.audio),
         any(_matches_language(s, "japanese") for s in info.audio),
-        any(_matches_language(s, "english") for s in info.subtitles),
+        any(_matches_language(s, "english") and not is_signs_songs(s) for s in info.subtitles),
     )
 
 
@@ -334,14 +345,30 @@ def _real_container(format_name: str) -> Optional[str]:
     return None
 
 
-def build_plan(info: MediaInfo, settings: Dict[str, Any], ext: str) -> Optional[Plan]:
-    """Work out the ffmpeg options for a file.  ``None`` means "nothing to do"."""
-    if not settings.get("metadata_on"):
+def needs_mkv(info: MediaInfo) -> bool:
+    """Is this file not a Matroska file yet?  (Then it has to be remuxed to go out as an .mkv; a Matroska file called .mp4 only gets a new name.)"""
+    return _real_container(info.format_name) != "matroska"
+
+
+# What an MP4 has that Matroska cannot hold as it is: its text subtitles are written again as SRT (the text is kept, nothing else is
+# re-encoded), and its closed captions are left out
+MP4_TEXT_SUBTITLES = {"mov_text", "tx3g"}
+MP4_ONLY_SUBTITLES = {"eia_608", "eia_708", "cc_dec"}
+
+
+def build_plan(info: MediaInfo, settings: Dict[str, Any], ext: str, to_mkv: bool = False) -> Optional[Plan]:
+    """Work out the ffmpeg options for a file.  ``None`` means "nothing to do".
+
+    ``to_mkv``: the file is not Matroska and goes out as an .mkv, so it is remuxed whatever the settings say (``ext`` is then ``.mkv``,
+    the extension of the new file).  Only what an MKV can hold is mapped: no data tracks (a timecode), no cover picture.
+    """
+    if not settings.get("metadata_on") and not to_mkv:
         return None
+    on = bool(settings.get("metadata_on"))  # without metadata the file is only remuxed
     ext = (ext or "").lower()
-    meta = settings.get("meta") or {}
-    keep_audio = list(settings.get("keep_audio") or [])
-    keep_subs = list(settings.get("keep_subtitle") or [])
+    meta = (settings.get("meta") or {}) if on else {}
+    keep_audio = list(settings.get("keep_audio") or []) if on else []
+    keep_subs = list(settings.get("keep_subtitle") or []) if on else []
 
     if ext in AUDIO_TAG_EXTS:
         args = ["-map", "0", "-c", "copy", "-map_metadata", "0"]
@@ -369,23 +396,29 @@ def build_plan(info: MediaInfo, settings: Dict[str, Any], ext: str) -> Optional[
     else:
         sel_a = list(audio)
     sel_s = resolve_tokens(subs, keep_subs) if keep_subs else list(subs)
+    if to_mkv:
+        sel_s = [s for s in sel_s if s.codec not in MP4_ONLY_SUBTITLES]
 
     filtering = bool(keep_audio or keep_subs)
-    has_edits = filtering or any(meta.get(k) for k in ("title", "author", "artist", "audio", "subtitle", "video"))
+    has_edits = to_mkv or filtering or any(meta.get(k) for k in ("title", "author", "artist", "audio", "subtitle", "video"))
     if not has_edits:
         return None
 
-    out_video = info.of("video")
+    out_video = [s for s in info.of("video") if not (to_mkv and s.attached_pic)]
     maps = out_video + sel_a + sel_s + info.of("attachment")
-    if not filtering:
+    if not filtering and not to_mkv:
         maps += info.of("data")
 
     args: List[str] = ["-map_metadata", "0", "-map_chapters", "0"]
     for s in maps:
         args += ["-map", f"0:{s.index}"]
     args += ["-c", "copy"]
+    if to_mkv:
+        for j, s in enumerate(sel_s):
+            if s.codec in MP4_TEXT_SUBTITLES:
+                args += [f"-c:s:{j}", "srt"]
     real = _real_container(info.format_name)
-    if real and _EXT_CONTAINER.get(ext, real) != real:
+    if not to_mkv and real and _EXT_CONTAINER.get(ext, real) != real:
         # The name says one container and the file is another (a Matroska file called .mp4 is common).  It stays what it is, as it
         # does when it is only renamed: ffmpeg would pick the muxer from the name, and an MP4 cannot hold SRT subtitles or fonts.
         args += ["-f", real]

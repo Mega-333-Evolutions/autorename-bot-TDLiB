@@ -83,6 +83,10 @@ class FakeMessage:
         self.reply_to_msg_id = reply_to_id
         self.message = text
         self.raw_text = text
+        self.text = text
+        self.chat_id: Optional[int] = None  # (a private chat: the user's id; FakeEvent sets it)
+        self.is_private = True
+        self.grouped_id: Optional[int] = None  # the album it belongs to
         self.entities = entities
         self.out = out
         self.fwd_from = object() if fwd else None
@@ -117,6 +121,7 @@ class FakeEvent:
         self.sender_id = sender
         self.chat_id = sender if chat is None else chat
         self.is_private = private
+        self.message.chat_id, self.message.is_private = self.chat_id, private
         self.id = self.message.id
         self.raw_text = self.message.raw_text
         self.pattern_match = None

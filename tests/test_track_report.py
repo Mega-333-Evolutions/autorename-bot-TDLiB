@@ -89,8 +89,25 @@ def expected_lines(eng_audio, jpn_audio, eng_subs):
     ([sub("jpn", "English")], (False, False, False)),
     ([sub("eng", "Spanish")], (False, False, True)),
     ([sub("spa", "English subtitles")], (False, False, False)),
-    # a track that only has English signs and songs is an English track
-    ([sub("eng", "Signs & Songs", forced=True)], (False, False, True)),
+    # a "Signs & Songs" track is not English subtitles: it only holds the on-screen text and the songs, not the dialogue
+    ([sub("eng", "Signs & Songs", forced=True)], (False, False, False)),
+    ([audio("jpn"), sub("eng", "Signs & Songs")], (False, True, False)),
+    ([audio("jpn"), sub("eng", "Signs and Songs"), sub("eng", "Signs/Songs"), sub("en", "signs + songs")], (False, True, False)),
+    ([sub("eng", "English (Signs & Songs)")], (False, False, False)),
+    ([sub("eng", "Songs & Signs"), sub("eng", "S&S"), sub("eng", "Signs&Songs"), sub("eng", "Sign & Song")], (False, False, False)),
+    ([sub("eng", "Signs n Songs"), sub("eng", "Signs, Songs"), sub("eng", "Signs\\Songs"), sub("eng", "Signs Songs")], (False, False, False)),
+    # ... but the full English track next to it is
+    ([audio("jpn"), sub("eng", "Signs & Songs"), sub("eng", "English")], (False, True, True)),
+    ([audio("jpn"), sub("eng", "Full subtitles"), sub("eng", "Signs & Songs")], (False, True, True)),
+    ([audio("jpn"), sub("eng"), sub("eng", "Signs & Songs")], (False, True, True)),
+    # names that only look like it
+    ([sub("eng", "Design & Songs")], (False, False, True)),
+    ([sub("eng", "Signs")], (False, False, True)),
+    ([sub("eng", "Songs")], (False, False, True)),
+    ([sub("eng", "Signs & Songstress")], (False, False, True)),
+    ([sub("eng", "S&Sub")], (False, False, True)),
+    # the rule is about subtitles: an audio track is read by its language only
+    ([audio("eng", "Signs & Songs")], (True, False, False)),
 ])
 def test_what_a_file_has(streams, expected):
     assert track_flags(info_of(*streams)) == expected

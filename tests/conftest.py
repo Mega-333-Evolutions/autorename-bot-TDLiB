@@ -12,10 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bot.errorlog import ChannelLogHandler  # noqa: E402
 
-from .appkit import ctx  # noqa: E402  the handler-level fixture, shared by every test module
+from .appkit import ctx, held  # noqa: E402  the handler-level fixtures, shared by every test module
 from .test_dbcheck_flow import chk  # noqa: E402  the one of the "is it posted already?" tests, which the swap tests use as well
 
-__all__ = ["ctx", "chk", "needs_ffmpeg"]
+__all__ = ["ctx", "held", "chk", "needs_ffmpeg"]
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
 needs_ffmpeg = pytest.mark.skipif(not HAVE_FFMPEG, reason="ffmpeg/ffprobe not installed")

@@ -10,7 +10,7 @@ from PIL import Image
 from bot import app as appmod
 from bot.tg import types
 
-from .appkit import ADMIN_CFG, OWNER, STRANGER, auto_thumb, autofmt, click, data_of, edit_auto, jpeg, say, send_doc
+from .appkit import ADMIN_CFG, OWNER, STRANGER, auto_thumb, autofmt, click, data_of, edit_auto, jpeg, only_the_picture_menu, say, send_doc
 from .tgfakes import FakeEvent, FakeMessage, dispatch, make_file
 
 GIF_BYTES = b"\x00\x00\x00\x18ftypmp42-fake-animation-bytes"
@@ -238,7 +238,7 @@ async def test_extra_files_right_after_are_skipped_and_do_not_become_the_thumbna
     assert len(uploads(ctx)) == 1 and await autofmt(ctx) is None and ctx.app.queue.waiting == 0  # no photo was saved as a thumbnail
     ctx.app._recent[OWNER][1] -= appmod.ONE_SHOT_GRACE + 1
     ev = await send_photo(ctx, mid=54)
-    assert ev.out == [] and await auto_thumb(ctx) is None and await autofmt(ctx) is None  # after the grace a photo is just ignored
+    assert only_the_picture_menu(ev) and await auto_thumb(ctx) is None and await autofmt(ctx) is None  # after the grace a photo is asked about, as any other
 
 
 # ---------------------------------------------------------------------------
