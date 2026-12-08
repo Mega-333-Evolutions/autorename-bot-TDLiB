@@ -12,7 +12,7 @@ from telethon.sessions import StringSession
 
 from bot import userbot as ub
 from bot.errors import UserbotError
-from bot.userbot import Userbot, explain, file_name_of, media_key, same_name
+from bot.userbot import Userbot, explain, file_name_of, media_key, same_file, same_name, search_queries
 
 DB = -1002000000001  # the Database Channel (as the bot numbers it)
 REAL = 2000000001  # ... and as the account numbers it
@@ -210,6 +210,53 @@ def test_names_are_the_same_when_they_are_the_same_letters():
     assert not same_name("", "") and not same_name("", "a.mkv") and not same_name("a.mkv", "")
 
 
+@pytest.mark.parametrize(
+    "found, name, same",
+    [
+        ("a.mkv", "a.mkv", True),
+        ("a.mp4", "a.mkv", True),  # a .mkv and a .mp4 of one name are one file, whichever is looked for
+        ("a.mkv", "a.mp4", True),
+        ("a.MKV", "a.mp4", True),  # ... whatever the capitals of the extension
+        ("a.mp4", "a.MKV", True),
+        ("Café.mp4", "Café.mkv", True),  # ... and the accent written in one piece or in two
+        ("a.avi", "a.avi", True),  # (any file is its own twin)
+        ("a", "a", True),
+        ("a.mkv", "A.mkv", False),  # the name itself has to be the same, capitals and all
+        ("A.mp4", "a.mkv", False),
+        ("a b.mp4", "a.mkv", False),
+        ("a [Dual].mp4", "a.mkv", False),
+        ("a.avi", "a.mkv", False),  # only these two are one another's twins
+        ("a.mkv", "a.avi", False),
+        ("a.mp3", "a.mp4", False),
+        ("a", "a.mkv", False),
+        ("", "a.mkv", False),
+        ("a.mkv", "", False),
+        ("", "", False),
+        (".mp4", ".mkv", False),  # (nothing is left of the name)
+    ],
+)
+def test_a_mkv_and_a_mp4_of_one_name_are_the_same_file(found, name, same):
+    assert same_file(found, name) is same
+
+
+@pytest.mark.parametrize(
+    "name, queries",
+    [
+        ("One piece - 0002.mkv", ["One piece - 0002.mkv", "One piece - 0002.mp4", "One piece - 0002"]),
+        ("One piece - 0002.mp4", ["One piece - 0002.mp4", "One piece - 0002.mkv", "One piece - 0002"]),
+        ("One piece - 0002.MKV", ["One piece - 0002.MKV", "One piece - 0002.mp4", "One piece - 0002"]),
+        ("One   piece  -  0002.mkv", ["One piece - 0002.mkv", "One piece - 0002.mp4", "One piece - 0002"]),  # (blanks in a row are one)
+        ("Song.mp3", ["Song.mp3", "Song"]),  # only a .mkv and a .mp4 have a twin
+        ("Movie", ["Movie"]),
+        ("", []),
+        ("   ", []),
+        (None, []),
+    ],
+)
+def test_what_the_channel_is_searched_for(name, queries):
+    assert search_queries(name) == queries
+
+
 def test_what_went_wrong_is_said_in_words():
     assert explain(UserbotError("so and so")) == "so and so"
     assert explain(asyncio.TimeoutError()) == "Telegram did not answer within 30 seconds."
@@ -310,19 +357,100 @@ async def test_the_file_with_that_name_is_found(bot, account):
     assert await bot.find_same_name(DB, NAME) == 11
 
 
-async def test_the_search_is_for_the_name_without_its_extension(bot, account):
-    account.in_channel(11, NAME, 2)
-    await bot.find_same_name(DB, NAME)
-    assert account.searches == [(REAL, "[S01E05] Tokyo Revengers [1080p]", ub.SEARCH_LIMIT)]
+STEM = "[S01E05] Tokyo Revengers [1080p]"
+NAME_MP4 = STEM + ".mp4"
+
+
+def asked(account):
+    """What the account was searched for, in order."""
+    return [query for _channel, query, _limit in account.searches]
+
+
+async def test_the_search_is_for_the_name_with_each_extension_and_then_without_one(bot, account):
+    await bot.find_same_name(DB, NAME)  # (nothing is there: all of them are tried)
+    assert account.searches == [(REAL, NAME, ub.SEARCH_LIMIT), (REAL, NAME_MP4, ub.SEARCH_LIMIT), (REAL, STEM, ub.SEARCH_LIMIT)]
+    account.searches.clear()
+    await bot.find_same_name(DB, NAME_MP4)
+    assert asked(account) == [NAME_MP4, NAME, STEM]
+    account.searches.clear()
     await bot.find_same_name(DB, "[S01E05]   Tokyo   Revengers [1080p].mkv")
-    assert account.searches[-1][1] == "[S01E05] Tokyo Revengers [1080p]"
+    assert asked(account) == [NAME, NAME_MP4, STEM]
 
 
-async def test_only_a_file_with_exactly_that_name_counts(bot, account):
-    account.in_channel(10, "[S01E05] Tokyo Revengers [1080p].mp4", 1)  # another extension
+async def test_the_search_stops_at_the_first_query_that_finds_the_file(bot, account):
+    account.in_channel(11, NAME, 2)
+    assert await bot.find_same_name(DB, NAME) == 11
+    assert asked(account) == [NAME]
+
+
+async def test_the_same_name_with_the_other_video_extension_is_the_file(bot, account):
+    account.in_channel(10, NAME_MP4, 1)  # an old upload: it was an .mp4
+    assert await bot.find_same_name(DB, NAME) == 10
+    assert asked(account) == [NAME, NAME_MP4]  # (found by the second search)
+
+
+async def test_an_mp4_is_found_by_the_name_of_its_mkv_and_the_other_way_round(bot, account):
+    account.in_channel(10, NAME, 1)
+    assert await bot.find_same_name(DB, NAME_MP4) == 10
+    account.in_channel(11, "[S01E06] Tokyo Revengers [1080p].mp4", 2)
+    assert await bot.find_same_name(DB, "[S01E06] Tokyo Revengers [1080p].mkv") == 11
+
+
+async def test_the_capitals_of_the_extension_do_not_matter(bot, account):
+    account.in_channel(10, STEM + ".MP4", 1)
+    assert await bot.find_same_name(DB, NAME) == 10
+
+
+async def test_the_name_as_it_is_comes_before_the_other_extension(bot, account):
+    account.in_channel(10, NAME, 1)
+    account.in_channel(11, NAME_MP4, 2)  # newer, but it has the other extension
+    assert await bot.find_same_name(DB, NAME) == 10
+    assert await bot.find_same_name(DB, NAME_MP4) == 11
+
+
+async def test_the_newest_of_the_files_of_a_query_is_taken_whatever_their_extension(bot, account):
+    account.in_channel(10, NAME_MP4, 1)
+    account.in_channel(11, NAME_MP4, 2)
+    assert await bot.find_same_name(DB, NAME) == 11
+
+
+async def test_the_bare_name_is_looked_for_last(bot, account):
+    account.in_channel(10, NAME, 1)
+    search = account.iter_messages
+
+    async def only_the_bare_name(peer, search=None, limit=None):  # (as if Telegram did not take the extension for a word of the name)
+        if search == STEM:
+            async for message in original(peer, search=search, limit=limit):
+                yield message
+        else:
+            account.searches.append((peer.channel_id, search, limit))
+
+    original, account.iter_messages = search, only_the_bare_name
+    assert await bot.find_same_name(DB, NAME) == 10
+    assert asked(account) == [NAME, NAME_MP4, STEM]
+
+
+async def test_a_search_that_fails_after_a_search_without_a_hit_is_said(bot, account):
+    account.in_channel(10, NAME_MP4, 1)
+    first = account.iter_messages
+
+    async def second_fails(peer, search=None, limit=None):
+        if search == NAME_MP4:
+            raise errors.FloodWaitError(request=None, capture=7)
+        async for message in first(peer, search=search, limit=limit):
+            yield message
+
+    account.iter_messages = second_fails
+    with pytest.raises(UserbotError, match="wait 7 seconds"):
+        await bot.find_same_name(DB, NAME)
+
+
+async def test_only_a_file_with_that_name_counts(bot, account):
+    account.in_channel(10, "[S01E05] Tokyo Revengers [1080p].avi", 1)  # another kind of file
     account.in_channel(11, "[S01E05] Tokyo Revengers [1080p] [Dual].mkv", 2)  # the search finds it, the name differs
     account.in_channel(12, "[s01e05] tokyo revengers [1080p].mkv", 3)  # other capitals
     account.in_channel(13, "chat", 4, caption=NAME)  # the name is in the caption of a file with another name
+    account.in_channel(14, "[S01E05] Tokyo Revengers [1080p].mp3", 5)  # (an audio file of the name is not its twin)
     assert await bot.find_same_name(DB, NAME) is None
 
 
@@ -494,6 +622,21 @@ async def test_a_chat_that_cannot_be_read_is_said(bot, account):
 
 async def test_a_message_with_another_file_name_is_left_alone(bot, account):
     message = account.in_channel(11, "[S01E06] Tokyo Revengers [1080p].mkv", 2)  # it was replaced by another file meanwhile
+    account.handed(NAME, 50)
+    with pytest.raises(UserbotError, match="does not hold a file with this name any more"):
+        await swapped(bot, account)
+    assert account.requests == [] and message.media.document.id == 2
+
+
+async def test_a_message_with_the_other_video_extension_of_the_name_is_swapped_too(bot, account):
+    message = account.in_channel(11, NAME_MP4, 2, caption="<old>")  # (what the search found for the .mkv)
+    account.handed(NAME, 50)
+    await swapped(bot, account)
+    assert message.media.document.id == 50 and message.id == 11 and message.file.name == NAME
+
+
+async def test_a_message_that_has_another_kind_of_file_of_the_name_is_left_alone(bot, account):
+    message = account.in_channel(11, STEM + ".avi", 2)
     account.handed(NAME, 50)
     with pytest.raises(UserbotError, match="does not hold a file with this name any more"):
         await swapped(bot, account)

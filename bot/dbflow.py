@@ -34,12 +34,14 @@ the post that has it, or ``Found: no``.
    "Replace the link of the published post" (the channel, the post that has the episode, the copy) in the communication chat, and the
    channel post bot puts the link of the copy on that post's button and answers "post updated successfully" or "replacement failed".
 9. Not found, or the check failed or got no answer: the offer above, as it always was (with a line that says why, when there is a reason).
-10. When a post has the episode and a userbot is set up (USERBOT_SESSION, see ``userbot``), a second check follows: is there a file with the very
-    same name in the Database Channel?  (A bot cannot search a channel; the userbot can.)  Both checks true: the question is the same, but Yes
-    swaps the file of that message for this episode: the file goes to the chat of the userbot account with this bot and the userbot edits the
-    message in place (default caption).  The message keeps its id, so the link on the post stays valid and the channel post bot is told nothing.
-    Only the first check true (no such file, no userbot, or the userbot could not look): Yes works as in 8.  The first check false: the second
-    is not made and the usual upload offer comes.
+10. With a userbot (USERBOT_SESSION, see ``userbot``) a second check is made whatever the first one said (also for a format without a Channel, and
+    when the first check could not be made): is there a file with the very same name - as .mkv or as .mp4 - in the Database Channel?  (A bot
+    cannot search a channel; the userbot can, on Telegram's servers, so a channel of any size is covered.)  When there is, Yes swaps the file of
+    that message for this episode: the file goes to the chat of the userbot account with this bot and the userbot edits the message in place
+    (default caption).  The message keeps its id, so every link to it stays valid and the channel post bot is told nothing.  The question is the
+    one of 8 when a post has the episode, and "This file is already in the Database Channel" when no post is known.  Only the first check true
+    (no such file, no userbot, or the userbot could not look): Yes works as in 8.  Neither true: the usual upload offer comes (with a line that
+    says why when the userbot could not look).
 Guest admins are never asked anything (see ``App._offer_upload``).
 
 Nothing about a running upload or deletion is stored: the buttons carry what is needed, and a restart in the middle just leaves
@@ -220,9 +222,11 @@ def default_caption(name: str) -> str:
 
 def swap_data(target: int, sent_id: int, same: int, channel: int, post: int) -> str:
     """The data of the Yes button that swaps the file of message ``same`` of the Database Channel for the episode.  It names the post that has
-    the episode as well when that fits Telegram's limit: a failure can then offer to replace the link of that post instead."""
-    full = f"{PREFIX}:m:{target}:{sent_id}:{same}:{channel}:{post}"
-    return full if len(full.encode()) <= CALLBACK_MAX else f"{PREFIX}:m:{target}:{sent_id}:{same}"
+    the episode as well (when there is one, and when that fits Telegram's limit): a failure can then offer to replace the link of that post
+    instead."""
+    short = f"{PREFIX}:m:{target}:{sent_id}:{same}"
+    full = f"{short}:{channel}:{post}"
+    return full if channel and post and len(full.encode()) <= CALLBACK_MAX else short
 
 
 def channel_link(channel: int, message: int) -> str:
@@ -329,9 +333,20 @@ def _message_ref(message: int, link: str) -> str:
     return f'<a href="{esc(link)}">message {message}</a>' if link else f"message {message}"
 
 
-def replace_question_text(name: str, ask: Ask, found: Found, same: Optional[int] = None, extra: str = "", same_link: str = "") -> str:
+def replace_question_text(name: str, ask: Optional[Ask], found: Optional[Found], same: Optional[int] = None, extra: str = "", same_link: str = "") -> str:
     """The question for an episode that is posted already.  ``same``: the file with this name that is in the Database Channel too (message id),
-    which Yes swaps in place; without it Yes uploads the file and puts its link on the button.  ``extra``: what else there is to say."""
+    which Yes swaps in place; without it Yes uploads the file and puts its link on the button.  ``extra``: what else there is to say.
+    ``found`` is ``None`` when no post is known to have the episode and ``same`` is the reason to ask: only the swap is possible."""
+    if found is None:
+        lines = ["♻️ <b>This file is already in the Database Channel</b>", _name(name)]
+        if ask is not None:
+            lines.append(f"🎞 Season {ask.season}, episode {esc(ask.episode)}")
+        lines += [
+            f"🗂 The same file is in the Database Channel: {_message_ref(same or 0, same_link)}",
+            extra,
+            "Do you want to replace it with this file? That file is swapped in place, so its link stays the same; nothing else changes.",
+        ]
+        return "\n".join(line for line in lines if line)
     where = f"🎞 Season {ask.season}, episode {esc(ask.episode)}"
     if found.banner:
         where += f" - in <b>{esc(clip(found.banner, 100))}</b>"
@@ -350,13 +365,14 @@ def replace_question_text(name: str, ask: Ask, found: Found, same: Optional[int]
     return "\n".join(line for line in lines if line)
 
 
-def swapped_text(name: str, same: int, same_link: str = "", buttons_lost: bool = False) -> str:
-    """The file of a message of the Database Channel is the episode now."""
+def swapped_text(name: str, same: int, same_link: str = "", buttons_lost: bool = False, post: bool = True) -> str:
+    """The file of a message of the Database Channel is the episode now.  ``post``: a post that has the episode is known (and was left alone)."""
     lines = [
         "✅ <b>Replaced in the Database Channel</b>",
         _name(name),
         f"🗂 The file of {_message_ref(same, same_link)} is this episode now (default caption).",
-        "Its link is the same as before, so the post keeps working; the post was not touched.",
+        "Its link is the same as before, so the post keeps working; the post was not touched."
+        if post else "Its link is the same as before, so whatever points to it keeps working.",
     ]
     if buttons_lost:
         lines.append("⚠️ Telegram took the buttons off that message with the edit (a user account cannot set buttons). The link still works.")
@@ -516,14 +532,15 @@ class DbFlow:
         channel = (job.fmt or {}).get("channel")
         reply_to = sent_id if target == job.chat_id else job.msg_id
         ask = ask_about(job.new_name, channel) if self.check_enabled else None
+        looks = self.check_enabled and self._userbot_on()  # the userbot looks for the file in the Database Channel, whatever the first check says
         waiting = None
-        if ask is not None:  # is it posted in the channel already?  The answer decides which question this message turns into
+        if ask is not None or looks:  # is it there already?  The answer decides which question this message turns into
             waiting = await self.client.send_message(
                 job.chat_id, checking_text(job.new_name), parse_mode="html", link_preview=False, reply_to=reply_to
             )
         shown = _id_of(waiting)
-        if ask is not None and shown is not None:
-            self._spawn(self._check(job.chat_id, shown, job.new_name, target, sent_id, ask))
+        if (ask is not None or looks) and shown is not None:
+            self._spawn(self._check(job.chat_id, shown, job.new_name, target, sent_id, ask, channel))
             return
         text, rows = self._offer(job.new_name, target, sent_id, channel)
         await self.client.send_message(
@@ -537,21 +554,31 @@ class DbFlow:
         return offer_text(name, episode_of(name), channel, extra), rows
 
     # ------------------------------------------------------------ is it posted already?
-    async def _check(self, chat_id: int, msg_id: int, name: str, target: int, sent_id: int, ask: Ask) -> None:
-        """Ask the channel post bot whether the episode is posted already, and turn the "Checking…" message into the question that fits:
-        "replace it?" when it is, the usual upload offer when it is not (or when the check could not be made)."""
+    def _userbot_on(self) -> bool:
+        return self.userbot is not None and bool(self.userbot.enabled)
+
+    async def _check(self, chat_id: int, msg_id: int, name: str, target: int, sent_id: int, ask: Optional[Ask], channel: Optional[int]) -> None:
+        """Turn the "Checking…" message into the question that fits.  First the channel post bot is asked whether the episode is posted already
+        (``ask``: there is nothing to ask for a format without a Channel or a file without a title and an episode), then the userbot whether this
+        very file is in the Database Channel, whatever the first answer was.  A post that has the episode: "replace it?" (the swap when the file is
+        there too, else the link is replaced); no post but the file is there: "replace it?" with the swap only; neither, or nothing could be
+        checked: the usual upload offer."""
         found: Optional[Found] = None
         extra = ""
-        try:
-            found, extra = await self._asked(ask, name)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the usual offer comes
-            log.exception("the check whether the episode is posted already went wrong")
-            extra = f"⚠️ I could not check whether this episode is already uploaded: {_why(exc)}"
-        if found is not None:
-            same, why = await self._same_file(name)  # the second check: is this very file in the Database Channel?
-            yes = swap_data(target, sent_id, same, ask.channel, found.post) if same is not None else f"{PREFIX}:r:{target}:{sent_id}:{ask.channel}:{found.post}"
+        if ask is not None:
+            try:
+                found, extra = await self._asked(ask, name)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the usual offer comes
+                log.exception("the check whether the episode is posted already went wrong")
+                extra = f"⚠️ I could not check whether this episode is already uploaded: {_why(exc)}"
+        same, why = await self._same_file(name, found is not None)  # the second check: is this very file in the Database Channel?
+        if found is not None or same is not None:
+            if same is not None:
+                yes = swap_data(target, sent_id, same, ask.channel if found is not None else 0, found.post if found is not None else 0)
+            else:
+                yes = f"{PREFIX}:r:{target}:{sent_id}:{ask.channel}:{found.post}"
             if len(yes.encode()) <= CALLBACK_MAX:
                 no = f"{PREFIX}:n:{target}:{sent_id}"  # the same No as the upload offer has: it asks about the Share URL
                 text = replace_question_text(
@@ -561,15 +588,17 @@ class DbFlow:
                 await self._show(chat_id, msg_id, text, [[("✅ Yes, replace it", yes), ("❌ No", no)]])
                 return
             extra = "ℹ️ It is posted already, but its data does not fit a button, so it cannot be replaced from here."
-        text, rows = self._offer(name, target, sent_id, ask.channel, extra)
+            why = ""
+        text, rows = self._offer(name, target, sent_id, channel, "\n".join(line for line in (extra, why) if line))
         await self._show(chat_id, msg_id, text, rows)
 
-    async def _same_file(self, name: str) -> Tuple[Optional[int], str]:
-        """The second check, for an episode that is posted: the newest file with this very name in the Database Channel (its message id),
-        looked for by the userbot.  ``(None, "")`` when there is none, or no userbot is set up (nothing to say); ``(None, a line)`` when the
-        userbot could not look: the link is replaced then, and the line says why."""
+    async def _same_file(self, name: str, posted: bool = True) -> Tuple[Optional[int], str]:
+        """The second check: the file with this very name in the Database Channel - or the one with the other video extension, .mkv / .mp4 - (its
+        message id), looked for by the userbot.  ``(None, "")`` when there is none, or no userbot is set up (nothing to say); ``(None, a line)`` when
+        the userbot could not look: ``posted`` (a post has the episode), the link is replaced then; otherwise it is not known whether the file is
+        there.  The line says why."""
         userbot = self.userbot
-        if userbot is None or not userbot.enabled:
+        if not self._userbot_on():
             return None, ""
         try:
             return await asyncio.wait_for(userbot.find_same_name(self.cfg.db_channel, name), self.userbot_wait), ""
@@ -582,7 +611,8 @@ class DbFlow:
         except Exception as exc:  # noqa: BLE001
             log.exception("the userbot could not look in the Database Channel")
             why = f"{type(exc).__name__}: {exc}"
-        return None, f"ℹ️ The userbot could not look for this file in the Database Channel, so the link is replaced instead: {esc(clip(why, 300))}"
+        then = "the link is replaced instead" if posted else "I do not know whether it is there already"
+        return None, f"ℹ️ The userbot could not look for this file in the Database Channel, so {then}: {esc(clip(why, 300))}"
 
     async def _asked(self, ask: Ask, name: str) -> Tuple[Optional[Found], str]:
         """The check: ``(the post that has the episode or None, a line for the message that says why not, or what the channel post bot
@@ -988,7 +1018,7 @@ class DbFlow:
             lost = await asyncio.wait_for(
                 userbot.swap(self.cfg.db_channel, same, name=name, token=token, bot=username, caption=default_caption(name)), self.swap_wait
             )
-            await self._show(chat_id, msg_id, swapped_text(name, same, channel_link(self.cfg.db_channel or 0, same), bool(lost)))
+            await self._show(chat_id, msg_id, swapped_text(name, same, channel_link(self.cfg.db_channel or 0, same), bool(lost), bool(channel and post)))
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
@@ -1326,6 +1356,7 @@ class DbFlow:
         """Wait until no upload is under way (the tests use this)."""
         while self._tasks:
             await asyncio.gather(*list(self._tasks), return_exceptions=True)
+            await asyncio.sleep(0)  # (a task that is done leaves the set by a callback, which needs the loop's turn: gather of done tasks gives none)
 
     async def shutdown(self) -> None:
         for task in list(self._tasks):

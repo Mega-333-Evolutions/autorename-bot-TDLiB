@@ -1,7 +1,9 @@
-"""The second check and the second way to replace an episode.  When the channel post bot says the episode is posted, the userbot looks in the
-Database Channel for a file with the very same name.  Both true: Yes swaps the file of that message for the episode (the file goes to the
-chat of the userbot account, the userbot edits the message in place, default caption) and nobody has to change the post.  Only the first
-true (no such file, no userbot, or the userbot cannot look): Yes uploads the file and has the link of the post replaced."""
+"""The second check and the second way to replace an episode.  Whatever the channel post bot says about the episode, the userbot looks in the
+Database Channel for a file with the very same name (as .mkv or as .mp4).  That file there: Yes swaps the file of that message for the episode
+(the file goes to the chat of the userbot account, the userbot edits the message in place, default caption) and nobody has to change anything:
+the question is the one of the post when a post has the episode, and "This file is already in the Database Channel" when none does.  Only the
+first true (no such file, no userbot, or the userbot cannot look): Yes uploads the file and has the link of the post replaced.  Neither: the
+usual upload offer."""
 import asyncio
 import sys
 from types import SimpleNamespace
@@ -14,8 +16,10 @@ from bot.dbflow import DbFlow, channel_link, default_caption, make_userbot, repl
 from bot.errors import UserbotError
 
 from .appkit import OWNER, STRANGER, click, env_for
-from .test_dbcheck_flow import ACK, CAPTION, NO, POST, QUESTION, USUAL_BUTTONS, YES, answered, checked, found_reply, missing_reply, says, shown, updated_reply, usual
-from .test_dbflow import COMM, DB, NAME, SHOW, notices, the_notice, ref_of
+from .test_dbcheck_flow import (
+    ACK, CAPTION, CHECKING, NO, POST, QUESTION, USUAL_BUTTONS, YES, answered, checked, delivered, found_reply, missing_reply, says, shown, updated_reply, usual,
+)
+from .test_dbflow import COMM, DB, NAME, SHOW, notices, the_notice, ref_of, wait_for
 from .tgfakes import FakeMessage, document_message
 
 USERBOT_ID = 880001
@@ -33,6 +37,15 @@ QUESTION_SWAP = (
     "Do you want to replace it with this file? That file is swapped in place, so the button keeps its link; nothing else changes."
 )
 BUTTONS_SWAP = [("✅ Yes, replace it", SWAP), ("❌ No", NO)]
+QUESTION_FILE = (  # no post has the episode, but the same file is in the Database Channel
+    "♻️ <b>This file is already in the Database Channel</b>\n"
+    f"<code>{NAME}</code>\n"
+    "🎞 Season 1, episode 05\n"
+    f'🗂 The same file is in the Database Channel: <a href="{DB_LINK}">message {SAME}</a>\n'
+    "Do you want to replace it with this file? That file is swapped in place, so its link stays the same; nothing else changes."
+)
+BUTTONS_FILE = [("✅ Yes, replace it", SHORT), ("❌ No", NO)]
+LOOK_FAILED = "ℹ️ The userbot could not look for this file in the Database Channel, so I do not know whether it is there already: "
 
 
 class FakeUserbot:
@@ -96,6 +109,19 @@ async def swapped_via_yes(chk, ub, data=SWAP):
     return cb
 
 
+async def only_the_file(chk, ub, reply=missing_reply, **kw):
+    """No post has the episode (the first check is false), but the same file is in the Database Channel: the question that Yes swaps."""
+    ub.files[NAME] = SAME
+    await answered(chk, reply, **kw)
+
+
+async def swapped_without_a_post(chk, ub, data=SHORT):
+    await only_the_file(chk, ub)
+    cb = await click(chk, OWNER, data, msg_id=2001)
+    await chk.flow.idle()
+    return cb
+
+
 # ---------------------------------------------------------------------------
 # the second check
 # ---------------------------------------------------------------------------
@@ -131,18 +157,172 @@ async def test_without_a_userbot_there_is_no_second_check(chk, none):
     assert shown(chk)[1] == QUESTION and shown(chk)[2] == [("✅ Yes, replace it", YES), ("❌ No", NO)]
 
 
-async def test_the_second_check_is_not_made_when_the_first_is_false(chk, ub):
+# ---------------------------------------------------------------------------
+# the second check when no post has the episode
+# ---------------------------------------------------------------------------
+
+
+async def test_the_file_in_the_database_channel_is_enough_to_ask_the_replace_question(chk, ub):
+    await only_the_file(chk, ub)
+    entity, text, buttons, message = shown(chk)
+    assert (entity, message) == (OWNER, 2001)
+    assert text == QUESTION_FILE and buttons == BUTTONS_FILE  # (Yes swaps the file in place; no post to name)
+    assert ub.searches == [(DB, NAME)]  # (the second check was made although the first said no)
+    assert chk.client.edited[-1][2]["parse_mode"] == "html" and chk.client.edited[-1][2]["link_preview"] is False
+    assert not chk.client.files and not chk.client.forwarded and chk.client.deleted == []  # nothing happens before Yes
+    assert chk.flow._busy == set() and chk.flow.flows == {}
+
+
+async def test_neither_check_true_gives_the_usual_offer(chk, ub):
+    del ub.files[NAME]
     await answered(chk, missing_reply)
-    assert shown(chk)[1] == usual() and shown(chk)[2] == USUAL_BUTTONS  # (the file is there, but the episode is not posted: no "replace it")
-    assert ub.searches == []
+    assert ub.searches == [(DB, NAME)]  # (it was looked for)
+    assert shown(chk)[1] == usual() and shown(chk)[2] == USUAL_BUTTONS
 
 
-async def test_the_second_check_is_not_made_when_the_first_failed(chk, ub):
+async def test_what_the_channel_post_bot_noted_is_shown_in_the_question_of_the_file_too(chk, ub):
+    await only_the_file(chk, ub, lambda ref: missing_reply(ref, "No banner has this title."))
+    lines = shown(chk)[1].splitlines()
+    assert lines[-3:] == [f"🗂 The same file is in the Database Channel: <a href=\"{DB_LINK}\">message {SAME}</a>", "ℹ️ No banner has this title.", lines[-1]]
+    assert lines[-1].startswith("Do you want to replace it with this file?")
+
+
+async def test_a_first_check_that_failed_does_not_stop_the_second(chk, ub):
+    ub.files[NAME] = SAME
     nid, ref = await checked(chk)
     await says(chk, nid, f"{ACK}\nRef: {ref}")
     await says(chk, nid, f"❌ Check failed: no\nRef: {ref}")
     await chk.flow.idle()
-    assert "Upload this episode to the Database Channel?" in shown(chk)[1] and ub.searches == []
+    text = shown(chk)[1]
+    assert text.startswith("♻️ <b>This file is already in the Database Channel</b>") and "⚠️ I could not check whether this episode is already uploaded: no" in text
+    assert text.endswith("nothing else changes.") and shown(chk)[2] == BUTTONS_FILE and ub.searches == [(DB, NAME)]
+
+
+async def test_a_channel_post_bot_that_is_down_does_not_stop_the_second_check(chk, ub):
+    ub.files[NAME] = SAME
+    await checked(chk)  # (nobody answers)
+    await wait_for(lambda: bool(chk.client.edited))
+    await chk.flow.idle()
+    text = shown(chk)[1]
+    assert "did not answer within 1 seconds (down?)" in text and shown(chk)[2] == BUTTONS_FILE
+
+
+async def test_idle_gives_the_loop_its_turn_when_a_task_has_finished_but_its_callback_has_not_run(chk, monkeypatch):
+    done = asyncio.get_running_loop().create_future()
+    done.set_result(None)
+    chk.flow._tasks.add(done)
+    done.add_done_callback(chk.flow._tasks.discard)  # (it runs on the loop's next turn: waiting for finished tasks gives the loop none)
+    calls, real_gather = [], asyncio.gather
+
+    def counting(*args, **kw):
+        calls.append(1)
+        assert len(calls) < 50, "idle() spins without giving the loop its turn"
+        return real_gather(*args, **kw)
+
+    monkeypatch.setattr(asyncio, "gather", counting)
+    await chk.flow.idle()
+    assert chk.flow._tasks == set() and len(calls) == 1
+
+
+async def test_a_first_check_that_failed_and_no_file_gives_the_usual_offer_with_the_reason(chk, ub):
+    del ub.files[NAME]
+    nid, ref = await checked(chk)
+    await says(chk, nid, f"{ACK}\nRef: {ref}")
+    await says(chk, nid, f"❌ Check failed: no\nRef: {ref}")
+    await chk.flow.idle()
+    assert shown(chk)[1] == usual("⚠️ I could not check whether this episode is already uploaded: no") and shown(chk)[2] == USUAL_BUTTONS
+    assert ub.searches == [(DB, NAME)]
+
+
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (UserbotError("The userbot account is not in the Database Channel."), "The userbot account is not in the Database Channel."),
+        (UserbotError("<b>& co</b>"), "&lt;b&gt;&amp; co&lt;/b&gt;"),
+        (RuntimeError("boom"), "RuntimeError: boom"),
+    ],
+)
+async def test_a_userbot_that_cannot_look_is_said_when_no_post_has_the_episode_either(chk, ub, error, said):
+    ub.search_error = error
+    await answered(chk, missing_reply)
+    assert shown(chk)[1] == usual(LOOK_FAILED + said) and shown(chk)[2] == USUAL_BUTTONS
+
+
+async def test_a_button_that_does_not_fit_leaves_out_the_line_about_the_userbot_too(chk, ub):
+    ub.search_error = UserbotError("no")
+    channel = -(10 ** 60)  # (the data of the Yes button that replaces the link is too long for Telegram)
+    await answered(chk, found_reply, channel=channel)
+    assert shown(chk)[1] == usual("ℹ️ It is posted already, but its data does not fit a button, so it cannot be replaced from here.", channel=channel)
+    assert shown(chk)[2][0][1].startswith("dbu:y:")
+
+
+async def test_a_note_and_a_userbot_failure_are_both_said_in_the_usual_offer(chk, ub):
+    ub.search_error = UserbotError("no")
+    await answered(chk, lambda ref: missing_reply(ref, "No banner has this title."))
+    assert shown(chk)[1] == usual(f"ℹ️ No banner has this title.\n{LOOK_FAILED}no")
+
+
+async def test_a_userbot_that_takes_too_long_is_given_up_when_no_post_has_the_episode(chk, ub):
+    chk.flow.userbot_wait = 0.1
+
+    async def never(channel, name):
+        await asyncio.sleep(30)
+
+    ub.find_same_name = never
+    await answered(chk, missing_reply)
+    assert shown(chk)[1] == usual(LOOK_FAILED + "it did not answer within 0 seconds") and shown(chk)[2] == USUAL_BUTTONS
+
+
+@pytest.mark.parametrize("name", [NAME, "Tokyo Revengers Movie.mkv", "[S01E05].mkv"])
+async def test_a_format_without_a_channel_is_asked_about_the_file_too(chk, ub, name):
+    ub.files[name] = SAME
+    await delivered(chk, name=name, channel=None)
+    (entity, text, kw), = chk.client.sent
+    assert entity == OWNER and text == CHECKING.replace(NAME, name) and kw["reply_to"] == 555
+    await chk.flow.idle()
+    assert not notices(chk)  # (nothing for the channel post bot: there is no channel to look in)
+    text = shown(chk)[1]
+    assert text == replace_question_text(name, None, None, SAME, "", DB_LINK)  # (no channel: no season and episode to name)
+    assert "🎞" not in text and shown(chk)[2] == BUTTONS_FILE and ub.searches == [(DB, name)]
+
+
+async def test_a_file_without_an_episode_number_is_asked_about_too_in_a_channel_format(chk, ub):
+    name = "Tokyo Revengers Movie.mkv"
+    ub.files[name] = SAME
+    await delivered(chk, name=name)  # (the format has a Channel, but there is no episode to look for in it)
+    await chk.flow.idle()
+    assert not notices(chk) and shown(chk)[1] == replace_question_text(name, None, None, SAME, "", DB_LINK) and shown(chk)[2] == BUTTONS_FILE
+
+
+@pytest.mark.parametrize("name, channel", [(NAME, None), ("Tokyo Revengers Movie.mkv", SHOW)])
+async def test_without_that_file_a_file_that_cannot_be_asked_about_gets_the_usual_offer(chk, ub, name, channel):
+    ub.files.clear()  # (the file is not in the Database Channel)
+    await delivered(chk, name=name, channel=channel)
+    await chk.flow.idle()
+    assert ub.searches == [(DB, name)]
+    assert shown(chk)[1] == usual(name=name, channel=channel) and shown(chk)[2] == [("✅ Yes", f"dbu:y:{OWNER}:555:{channel or 0}"), ("❌ No", NO)]
+
+
+async def test_a_userbot_that_cannot_look_is_said_for_a_file_that_cannot_be_asked_about_too(chk, ub):
+    ub.search_error = UserbotError("no")
+    await delivered(chk, channel=None)
+    await chk.flow.idle()
+    assert shown(chk)[1] == usual(LOOK_FAILED + "no", channel=None)
+
+
+@pytest.mark.parametrize("none", [True, False])
+async def test_without_a_userbot_a_file_that_cannot_be_asked_about_gets_the_offer_at_once(chk, none):
+    chk.flow.userbot = None if none else SimpleNamespace(enabled=False, find_same_name=lambda *a: pytest.fail("looked"))
+    await delivered(chk, channel=None)
+    (_entity, text, kw), = chk.client.sent
+    assert text == usual(channel=None) and "Checking" not in text and not notices(chk) and chk.flow.flows == {}
+
+
+async def test_with_the_check_switched_off_nothing_is_looked_for(chk, ub):
+    chk.flow.check_enabled = False
+    await delivered(chk)
+    await delivered(chk, channel=None, mid=556)
+    assert [text for _entity, text, _kw in chk.client.sent] == [usual(), usual(channel=None)] and ub.searches == [] and not notices(chk)
 
 
 @pytest.mark.parametrize(
@@ -218,6 +398,11 @@ def test_the_yes_button_that_swaps_names_the_post_too_when_that_fits():
     assert len(swap_data(-1009999999999, 21474836, 21474836, -1009999999999, 2147).encode()) <= 64  # whichever form, it fits
 
 
+def test_the_yes_button_of_a_swap_names_no_post_when_there_is_none():
+    assert swap_data(OWNER, 555, SAME, 0, 0) == SHORT
+    assert swap_data(OWNER, 555, SAME, SHOW, 0) == SHORT and swap_data(OWNER, 555, SAME, 0, 57) == SHORT
+
+
 def test_data_that_is_exactly_as_long_as_a_button_allows_is_kept_whole():
     whole = swap_data(OWNER, 555, SAME, DB, int("9" * 27))
     assert len(whole.encode()) == dbflow.CALLBACK_MAX and whole.count(":") == 6  # the post is named
@@ -237,6 +422,26 @@ def test_the_question_names_the_message_without_a_link_when_there_is_none():
     assert "🗂 The same file is in the Database Channel: message 7\n" in text and "<a href" in text  # (the post is a link, the message is not)
     assert text.count("<a href") == 1
     assert replace_question_text(NAME, ask, found, None) == QUESTION and replace_question_text(NAME, ask, found) == QUESTION
+
+
+def test_the_question_for_a_file_that_is_in_the_database_channel_and_in_no_post():
+    ask = dbflow.ask_about(NAME, SHOW)
+    assert replace_question_text(NAME, ask, None, SAME, "", DB_LINK) == QUESTION_FILE
+    assert replace_question_text(NAME, ask, None, SAME).splitlines()[3] == f"🗂 The same file is in the Database Channel: message {SAME}"
+    assert replace_question_text("Movie.mkv", None, None, SAME, "ℹ️ x").splitlines() == [
+        "♻️ <b>This file is already in the Database Channel</b>",
+        "<code>Movie.mkv</code>",
+        f"🗂 The same file is in the Database Channel: message {SAME}",
+        "ℹ️ x",
+        "Do you want to replace it with this file? That file is swapped in place, so its link stays the same; nothing else changes.",
+    ]
+
+
+def test_what_is_said_when_the_file_is_swapped_and_no_post_is_known():
+    lines = swapped_text(NAME, SAME, DB_LINK, post=False).splitlines()
+    assert lines[-1] == "Its link is the same as before, so whatever points to it keeps working." and len(lines) == 4
+    assert "post" not in "\n".join(lines).lower().replace("database channel", "")
+    assert swapped_text(NAME, SAME, DB_LINK, True, False).splitlines()[-1].startswith("⚠️ Telegram took the buttons")
 
 
 def test_what_is_said_when_the_file_is_swapped():
@@ -308,7 +513,47 @@ async def test_the_userbot_says_when_telegram_took_the_buttons_off(chk, ub):
 
 async def test_a_swap_that_is_started_with_the_short_button_works_the_same(chk, ub):
     await swapped_via_yes(chk, ub, SHORT)
-    assert shown(chk)[1] == swapped_text(NAME, SAME, DB_LINK) and len(ub.swaps) == 1
+    assert shown(chk)[1] == swapped_text(NAME, SAME, DB_LINK, post=False) and len(ub.swaps) == 1  # (no post is named: none is spoken of)
+
+
+async def test_yes_swaps_the_file_in_place_when_no_post_has_the_episode(chk, ub):
+    cb = await swapped_without_a_post(chk, ub)
+    assert cb.answers == [(None, False)] and cb.edits[0][0] == dbflow.processing_text("") and cb.edits[0][1] is None
+    (target, episode, kw), = chk.client.files  # the helper: the episode, sent to the chat of the userbot account
+    assert target == USERBOT_ID and episode.id == 555 and episode.file.name == NAME
+    assert ub.swaps == [{"channel": DB, "message": SAME, "name": NAME, "token": kw["caption"], "bot": "RenameBot", "caption": CAPTION}]
+    entity, text, buttons, message = shown(chk)
+    assert (entity, message, buttons) == (OWNER, 2001, []) and text == swapped_text(NAME, SAME, DB_LINK, post=False)
+    assert chk.client.deleted == [(USERBOT_ID, [3001])] and not chk.client.forwarded  # nothing was uploaded to the Database Channel
+    assert len(notices(chk)) == 1  # (the check, and nothing else: there is no post to change)
+    assert chk.flow._busy == set() and chk.flow.flows == {}
+
+
+async def test_the_message_of_a_swap_without_a_post_shows_how_far_it_is(chk, ub):
+    await swapped_without_a_post(chk, ub)
+    steps = [text for _entity, text, _kw in chk.client.edited[1:]]
+    assert steps == [
+        dbflow.processing_text(NAME, "⏳ Sending the file to the userbot's chat…"),
+        dbflow.processing_text(NAME, "✅ The file is in the userbot's chat", "⏳ The userbot is replacing the file…"),
+        swapped_text(NAME, SAME, DB_LINK, post=False),
+    ]
+    assert "post" not in steps[-1].replace("Database Channel", "").lower()
+
+
+async def test_a_file_without_a_channel_is_swapped_the_same_way(chk, ub):
+    ub.files[NAME] = SAME
+    await delivered(chk, channel=None)
+    await chk.flow.idle()
+    await click(chk, OWNER, SHORT, msg_id=2001)
+    await chk.flow.idle()
+    assert ub.swaps and ub.swaps[0]["message"] == SAME and shown(chk)[1] == swapped_text(NAME, SAME, DB_LINK, post=False)
+    assert not notices(chk)  # (the channel post bot is told nothing)
+
+
+async def test_no_asks_about_the_share_url_when_no_post_has_the_episode(chk, ub):
+    await only_the_file(chk, ub)
+    cb = await click(chk, OWNER, NO, msg_id=2001)
+    assert cb.edits[0][0] == dbflow.link_question_text() and ub.swaps == [] and not chk.client.files
 
 
 async def test_a_file_in_a_channel_is_swapped_from_where_it_is(chk, ub):
@@ -373,6 +618,17 @@ async def test_a_swap_that_came_with_the_short_button_offers_no_other_way(chk, u
     ub.swap_error = UserbotError("no")
     await swapped_via_yes(chk, ub, SHORT)
     assert shown(chk)[2] == [("🔁 Try again", SHORT), ("✖ Close", "x:close")]
+
+
+async def test_a_swap_that_fails_when_no_post_has_the_episode_offers_only_to_try_again(chk, ub):
+    ub.swap_error = UserbotError("Telegram refused the userbot (ChatAdminRequiredError).")
+    await swapped_without_a_post(chk, ub)
+    entity, text, buttons, message = shown(chk)
+    assert text == swap_failed_text(NAME, str(ub.swap_error)) and message == 2001 and buttons == [("🔁 Try again", SHORT), ("✖ Close", "x:close")]
+    ub.swap_error = None
+    await click(chk, OWNER, SHORT, msg_id=2001)
+    await chk.flow.idle()
+    assert shown(chk)[1] == swapped_text(NAME, SAME, DB_LINK, post=False) and len(ub.swaps) == 2
 
 
 async def test_ids_so_big_that_the_retry_button_needs_its_short_form_still_work(chk, ub):

@@ -27,7 +27,7 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 | File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension stays the same, except that an **`.mp4` goes out as an `.mkv`** (a real one, see *MP4 files become MKV*) |
 | Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself: its menu has **Set thumbnail**, where you pick the format) |
 | Metadata and tracks | **Default metadata** (`/metadata` panel): titles to write into the files, and **Keep Audio / Keep Subtitle**, which keeps only the listed tracks, in your order (stream copy, nothing is re-encoded). A format copies it with one tap: **Apply default metadata** |
-| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel is swapped in place (see *The userbot*) |
+| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel (`.mkv` or `.mp4`) is found by the userbot and swapped in place, whatever the post check says (see *The userbot*) |
 | Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles", and a *Signs & Songs* track does not count), see *Track report* |
 | Episode order | `/sequence` → send files in any order → `/sort`: they come back in episode order (season, then episode, then quality), with the **missing** and **repeated** episodes listed. After a batch of renames the bot also offers to do this by itself (**Yes / No / Send more**), and puts the text messages you sent among the files back in their places if you want |
 | Inspect | `/check` (what the bot reads from a name and caption), `/tracks`, `/mediainfo` (everything MediaInfo can read, on a **Telegraph page**), `/dc` (the data center a file is stored on) |
@@ -263,7 +263,8 @@ received*, reads the channel and answers **Episode check finished** with `Found:
 season, titles are matched loosely, and season 2 episode 22 never matches season 3 episode 22.
 
 * **Not posted** - or the check could not be made, or nobody answered (20 seconds for *received*, 150 for the result): the usual *Upload this
-  episode…* question, with a line that says why when there is a reason.
+  episode…* question, with a line that says why when there is a reason - unless the userbot finds the same file in the Database Channel, then
+  it is the question of the swap (see *The userbot*).
 * **Posted**: *♻️ This episode is already uploaded in the channel* (the post, its button and the banner it stands under) with
   **[✅ Yes, replace it] [❌ No]**. **No** works exactly like **No** on the upload question (it asks about the Share URL only).
   **Yes** uploads the episode to the Database Channel with the **default caption** (the file name in bold, not the format's caption) and writes
@@ -281,20 +282,25 @@ season, titles are matched loosely, and season 2 episode 22 never matches season
 
   It answers *Post updated successfully* or *Replacement failed*, and the message shows which. **🔁 Try again** repeats it.
 
-Guest admins are never asked. `CHECK_UPLOADED=off` switches the check off (the upload question then comes at once, as it did before); it is on by default.
+Guest admins are never asked. `CHECK_UPLOADED=off` switches the checks off, the userbot's too (the upload question then comes at once, as it did before); it is on by default.
 The channel post bot has to be a version that knows the check (its README, *Check if the episode is already uploaded*); an older one never answers and the
 upload question comes after the wait above.
 
 #### The userbot: a second check and a second way to replace
 
-Set `USERBOT_SESSION` (a Telethon string session of a normal Telegram account) and a post that has the episode gets a **second check**: the userbot looks
-in the Database Channel for a file with **exactly the same file name** as the episode you just renamed (a bot is not allowed to search a channel).
+Set `USERBOT_SESSION` (a Telethon string session of a normal Telegram account) and every episode you rename gets a **second check**, made **whatever the
+first one said** (also when no post has the episode, when the first check could not be made, and for a format without a Channel): the userbot searches the
+Database Channel for a file with **exactly the same file name** as the episode you just renamed (a bot is not allowed to search a channel). It does so
+**with `.mkv` and with `.mp4`**, and one hit with either extension is enough: the renamed *One Piece - 0002.mkv* is looked for as *One Piece - 0002.mkv* and
+as *One Piece - 0002.mp4*, and an old *….mp4* of the same name is the file that is replaced. The search is Telegram's own (`messages.Search`, like the search
+box of the app): nothing is indexed and no history is read through, so a channel with 7 000 messages and one with 70 000 are searched the same way.
 
 | Posted in the channel? (first check) | Same file name in the Database Channel? (second check) | **Yes** does |
 |---|---|---|
 | yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post and the channel post bot are not touched |
 | yes | no (no such file, no userbot, or the userbot could not look: the message says why) | **Replace the link**, as above: upload as a new post, the channel post bot swaps the link of the button |
-| no | (not made) | the usual *Upload this episode…* question |
+| no (or not asked: no Channel, no episode number; or the first check could not be made) | yes | **The swap**, the same one. The question reads *♻️ This file is already in the Database Channel* (no post is spoken of: none is known), and the channel post bot is told nothing; **No** works as above |
+| no (as above) | no (no such file, no userbot, or the userbot could not look: the message says why) | the usual *Upload this episode…* question |
 
 The message of the swap says which file is replaced (with a link to it), shows the steps (*sending the file to the userbot's chat*, *the userbot is replacing the file*)
 and ends with *Replaced in the Database Channel*; if it fails it says why and offers **🔁 Try again** and **📎 Replace the link instead**.
@@ -308,9 +314,10 @@ and ends with *Replaced in the Database Channel*; if it fails it says why and of
 3. The account has to be an **admin of the Database Channel with the "Edit messages of others" right** (the creator has it) and has to have **started
    this bot once** (`/start`): the bot cannot write to an account that never did, and the swap goes through that chat.
 
-Notes: the second check relies on Telegram's search by file name in the channel and takes the **newest** file with that exact name. A user account cannot set
+Notes: the second check relies on Telegram's search by file name in the channel: it searches for the name with each extension in turn (`.mkv`, `.mp4`; then
+the bare name) and takes the **newest** file of the first search that finds one with that exact name (or its `.mkv` / `.mp4` twin). A user account cannot set
 inline buttons, so after a swap Telegram may take the file store's **🔁 Share URL** button off that message; the link still works and the result message says so
-when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way.
+when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way and nothing is searched in the Database Channel.
 
 #### Track report
 

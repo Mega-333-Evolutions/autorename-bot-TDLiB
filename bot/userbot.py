@@ -1,7 +1,8 @@
 """A userbot - a normal Telegram account, logged in with a Telethon string session (USERBOT_SESSION) - for what a bot may not do in the
 Database Channel:
 
-* look for a file by its name (a bot is not allowed to search a channel);
+* look for a file by its name (a bot is not allowed to search a channel): Telegram does the searching on its servers, nothing is indexed, so the
+  whole channel is covered however many messages it has; a ``.mkv`` and a ``.mp4`` of one name count as the same file;
 * swap the file of a message for another one.  A bot cannot edit a message that belongs to another bot (the file store bot puts its
   "Share URL" button on every file of the channel), a member with the "Edit messages of others" right can.
 
@@ -20,7 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import unicodedata
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.extensions import html as tl_html
@@ -32,6 +33,7 @@ from .parser import split_ext
 log = logging.getLogger(__name__)
 
 SEARCH_LIMIT = 100  # hits of the search that are read (newest first)
+VIDEO_EXTENSIONS = (".mkv", ".mp4")  # the bot sends every .mp4 as .mkv, but an older upload in the channel may still be .mp4: one file, either way
 DM_POLLS = 10  # how often, and how long apart, the userbot looks in its chat with the bot for the file it was sent
 DM_WAIT = 0.5
 CONNECT_WAIT = 30.0  # seconds Telegram has to answer when the userbot logs in
@@ -63,6 +65,30 @@ def file_name_of(message: Any) -> str:
 def same_name(a: str, b: str) -> bool:
     """Two file names are one name: the same letters, however the accents are composed."""
     return bool(a) and unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
+
+
+def same_file(found: str, name: str) -> bool:
+    """``found`` is the file called ``name`` - or the same name with the other video extension: ``X.mkv`` and ``X.mp4`` are one file."""
+    if same_name(found, name):
+        return True
+    found_stem, found_ext = split_ext(found or "")
+    stem, ext = split_ext(name or "")
+    return found_ext.lower() in VIDEO_EXTENSIONS and ext.lower() in VIDEO_EXTENSIONS and same_name(found_stem, stem)
+
+
+def search_queries(name: str) -> List[str]:
+    """What the channel is searched for, in this order: the name as it is, the same name with the other video extension (``X.mkv`` and
+    ``X.mp4``; only for those two) and the name without an extension.  Any hit of any of them can be the file: ``same_file`` decides."""
+    stem, ext = split_ext(name or "")
+    names = [name or ""]
+    if ext.lower() in VIDEO_EXTENSIONS:
+        names += [stem + other for other in VIDEO_EXTENSIONS if other != ext.lower()]
+    queries: List[str] = []
+    for text in [*names, stem]:
+        query = " ".join(text.split())
+        if query and query not in queries:
+            queries.append(query)
+    return queries
 
 
 def _default_factory(cfg: Any) -> TelegramClient:
@@ -180,17 +206,20 @@ class Userbot:
 
     # ------------------------------------------------------------------ is this file in the channel?
     async def find_same_name(self, channel: int, name: str) -> Optional[int]:
-        """The newest message of ``channel`` that has a file called exactly ``name`` (its id); ``None`` when there is none."""
-        query = " ".join(split_ext(name or "")[0].split())
-        if not query:
+        """The message of ``channel`` (its id) that has a file called exactly ``name`` or, for a .mkv / .mp4, the same name with the other
+        extension; ``None`` when there is none.  Telegram searches its own servers (the channel is not read through or indexed): for each of
+        ``search_queries`` in turn, and the first query that has a match gives the newest of its matches."""
+        queries = search_queries(name)
+        if not queries:
             return None
         async with self._lock:
             await self._ready()
             peer = await self._peer(channel)
             try:
-                async for message in self.client.iter_messages(peer, search=query, limit=SEARCH_LIMIT):  # newest first
-                    if same_name(file_name_of(message), name):
-                        return int(message.id)
+                for query in queries:
+                    async for message in self.client.iter_messages(peer, search=query, limit=SEARCH_LIMIT):  # newest first
+                        if same_file(file_name_of(message), name):
+                            return int(message.id)
             except errors.FloodWaitError as exc:
                 raise UserbotError(f"Telegram asks the userbot to wait {getattr(exc, 'seconds', '?')} seconds.") from exc
             except errors.RPCError as exc:
@@ -201,12 +230,13 @@ class Userbot:
     async def swap(self, channel: int, message_id: int, *, name: str, token: str, bot: str, caption: str) -> bool:
         """Make message ``message_id`` of ``channel`` hold the file that was sent to the userbot's chat with ``bot`` (its username) under
         ``token``, with ``caption`` (HTML) as its caption.  The message keeps its id, so every link to it keeps working.  Only a message that
-        still holds a file called ``name`` is touched.  True when Telegram took the buttons off the message with the edit."""
+        still holds a file called ``name`` (or the same name with the other video extension, see ``same_file``) is touched.  True when Telegram
+        took the buttons off the message with the edit."""
         async with self._lock:
             await self._ready()
             peer = await self._peer(channel)
             before = await self._read(peer, message_id)
-            if not same_name(file_name_of(before), name):
+            if not same_file(file_name_of(before), name):
                 raise UserbotError("That message of the Database Channel does not hold a file with this name any more, so it is left alone.")
             helper = await self._helper(bot, token)
             media = utils.get_input_media(helper.media)
