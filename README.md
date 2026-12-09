@@ -290,10 +290,15 @@ upload question comes after the wait above.
 
 Set `USERBOT_SESSION` (a Telethon string session of a normal Telegram account) and every episode you rename gets a **second check**, made **whatever the
 first one said** (also when no post has the episode, when the first check could not be made, and for a format without a Channel): the userbot searches the
-Database Channel for a file with **exactly the same file name** as the episode you just renamed (a bot is not allowed to search a channel). It does so
-**with `.mkv` and with `.mp4`**, and one hit with either extension is enough: the renamed *One Piece - 0002.mkv* is looked for as *One Piece - 0002.mkv* and
+Database Channel for a file with **the same file name** as the episode you just renamed (a bot is not allowed to search a channel). The name is compared by
+its **letters and digits**: capitals, spaces and punctuation do not count, because the apps of Telegram do not show every character of a file name (the app of a
+phone shows *Dragon Ball Super: Beerus - E02.mkv* as *Dragon Ball Super Beerus - E02.mkv*, so the name you read is not always the name the file has). It does
+so **with `.mkv` and with `.mp4`**, and one hit with either extension is enough: the renamed *One Piece - 0002.mkv* is looked for as *One Piece - 0002.mkv* and
 as *One Piece - 0002.mp4*, and an old *….mp4* of the same name is the file that is replaced. The search is Telegram's own (`messages.Search`, like the search
-box of the app): nothing is indexed and no history is read through, so a channel with 7 000 messages and one with 70 000 are searched the same way.
+box of the app): nothing is indexed and no history is read through, so a channel with 7 000 messages and one with 70 000 are searched the same way, and a file
+of **any age** is found (one uploaded long before this bot was added is found as well as one of yesterday). Every search is written to the log (*userbot: …*:
+the file that matched and where, or the queries that were made, how many hits each had and the names of the first hits), so a file that was not recognised
+can be told from one that was not found.
 
 | Posted in the channel? (first check) | Same file name in the Database Channel? (second check) | **Yes** does |
 |---|---|---|

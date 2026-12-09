@@ -35,8 +35,9 @@ the post that has it, or ``Found: no``.
    channel post bot puts the link of the copy on that post's button and answers "post updated successfully" or "replacement failed".
 9. Not found, or the check failed or got no answer: the offer above, as it always was (with a line that says why, when there is a reason).
 10. With a userbot (USERBOT_SESSION, see ``userbot``) a second check is made whatever the first one said (also for a format without a Channel, and
-    when the first check could not be made): is there a file with the very same name - as .mkv or as .mp4 - in the Database Channel?  (A bot
-    cannot search a channel; the userbot can, on Telegram's servers, so a channel of any size is covered.)  When there is, Yes swaps the file of
+    when the first check could not be made): is there a file with the same name - the same letters and digits, as .mkv or as .mp4 - in the
+    Database Channel?  (A bot cannot search a channel; the userbot can, on Telegram's servers, so a channel of any size is covered, and a file
+    of any age: one uploaded long before this bot came is found as well as one of yesterday.)  When there is, Yes swaps the file of
     that message for this episode: the file goes to the chat of the userbot account with this bot and the userbot edits the message in place
     (default caption).  The message keeps its id, so every link to it stays valid and the channel post bot is told nothing.  The question is the
     one of 8 when a post has the episode, and "This file is already in the Database Channel" when no post is known.  Only the first check true
@@ -593,8 +594,8 @@ class DbFlow:
         await self._show(chat_id, msg_id, text, rows)
 
     async def _same_file(self, name: str, posted: bool = True) -> Tuple[Optional[int], str]:
-        """The second check: the file with this very name in the Database Channel - or the one with the other video extension, .mkv / .mp4 - (its
-        message id), looked for by the userbot.  ``(None, "")`` when there is none, or no userbot is set up (nothing to say); ``(None, a line)`` when
+        """The second check: the file with this name (the same letters and digits) in the Database Channel - or the one with the other video
+        extension, .mkv / .mp4 - (its message id), looked for by the userbot.  ``(None, "")`` when there is none, or no userbot is set up (nothing to say); ``(None, a line)`` when
         the userbot could not look: ``posted`` (a post has the episode), the link is replaced then; otherwise it is not known whether the file is
         there.  The line says why."""
         userbot = self.userbot

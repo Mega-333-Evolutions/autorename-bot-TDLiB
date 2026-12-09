@@ -2,7 +2,9 @@
 Database Channel:
 
 * look for a file by its name (a bot is not allowed to search a channel): Telegram does the searching on its servers, nothing is indexed, so the
-  whole channel is covered however many messages it has; a ``.mkv`` and a ``.mp4`` of one name count as the same file;
+  whole channel is covered however many messages it has - an old file as much as one of yesterday; a ``.mkv`` and a ``.mp4`` of one name count
+  as the same file, and a name is its letters and digits (capitals, blanks and punctuation do not count: the apps of Telegram do not show every
+  character of a file name, so the name a person reads on a file is not always the name it has);
 * swap the file of a message for another one.  A bot cannot edit a message that belongs to another bot (the file store bot puts its
   "Share URL" button on every file of the channel), a member with the "Edit messages of others" right can.
 
@@ -62,13 +64,21 @@ def file_name_of(message: Any) -> str:
     return getattr(getattr(message, "file", None), "name", None) or ""
 
 
+def name_key(name: str) -> str:
+    """A file name as what it is made of: its letters and digits, in lower case (accents composed one way, full-width letters as normal ones).
+    Blanks and punctuation are left out, as are the characters the apps of Telegram hide when they show a file name (a colon, a question mark,
+    a quote, a slash ... - the app of a phone shows *Dragon Ball Super: Beerus - E02.mkv* as *Dragon Ball Super Beerus - E02.mkv*)."""
+    return "".join(ch for ch in unicodedata.normalize("NFKC", name or "").casefold() if ch.isalnum())
+
+
 def same_name(a: str, b: str) -> bool:
-    """Two file names are one name: the same letters, however the accents are composed."""
-    return bool(a) and unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
+    """Two file names are one name: they are made of the same letters and digits (``name_key``), whatever the capitals, blanks and punctuation."""
+    key = name_key(a)
+    return bool(key) and key == name_key(b)
 
 
 def same_file(found: str, name: str) -> bool:
-    """``found`` is the file called ``name`` - or the same name with the other video extension: ``X.mkv`` and ``X.mp4`` are one file."""
+    """``found`` is the file called ``name`` (``same_name``) - or the same name with the other video extension: ``X.mkv`` and ``X.mp4`` are one file."""
     if same_name(found, name):
         return True
     found_stem, found_ext = split_ext(found or "")
@@ -206,24 +216,37 @@ class Userbot:
 
     # ------------------------------------------------------------------ is this file in the channel?
     async def find_same_name(self, channel: int, name: str) -> Optional[int]:
-        """The message of ``channel`` (its id) that has a file called exactly ``name`` or, for a .mkv / .mp4, the same name with the other
-        extension; ``None`` when there is none.  Telegram searches its own servers (the channel is not read through or indexed): for each of
-        ``search_queries`` in turn, and the first query that has a match gives the newest of its matches."""
+        """The message of ``channel`` (its id) that has a file called ``name`` (``same_name``: the same letters and digits) or, for a .mkv / .mp4,
+        the same name with the other extension; ``None`` when there is none.  Telegram searches its own servers (the channel is not read through
+        or indexed, and a message of any age is found): for each of ``search_queries`` in turn, and the first query that has a match gives the
+        newest of its matches.  What was found is logged, so that a file that was not recognised can be told from one that was not found."""
         queries = search_queries(name)
         if not queries:
             return None
+        hits: List[int] = []  # the number of hits of each query that was made
+        seen: List[str] = []  # the names of the first few hits, for the log when none of them is the file
         async with self._lock:
             await self._ready()
             peer = await self._peer(channel)
             try:
                 for query in queries:
+                    hits.append(0)
                     async for message in self.client.iter_messages(peer, search=query, limit=SEARCH_LIMIT):  # newest first
-                        if same_file(file_name_of(message), name):
+                        found = file_name_of(message)
+                        if same_file(found, name):
+                            log.info(
+                                "userbot: %r is message %s of channel %s%s (search %r)", name, message.id, channel,
+                                "" if found == name else f", where the file is called {found!r}", query,
+                            )
                             return int(message.id)
+                        hits[-1] += 1
+                        if len(seen) < 3 and found not in seen:  # (a message that several queries find is named once)
+                            seen.append(found)
             except errors.FloodWaitError as exc:
                 raise UserbotError(f"Telegram asks the userbot to wait {getattr(exc, 'seconds', '?')} seconds.") from exc
             except errors.RPCError as exc:
                 raise UserbotError(f"Telegram refused the search in the Database Channel ({type(exc).__name__}).") from exc
+        log.info("userbot: no file like %r in channel %s: searched %r, hits %s, file names of the first hits %r", name, channel, queries, hits, seen)
         return None
 
     # ------------------------------------------------------------------ the swap

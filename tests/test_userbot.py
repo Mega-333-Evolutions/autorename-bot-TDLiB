@@ -3,6 +3,7 @@ message for another one.  The account is faked: it keeps the messages of its cha
 import asyncio
 import copy
 import datetime
+import logging
 import re
 from types import SimpleNamespace
 
@@ -203,11 +204,17 @@ def test_the_name_of_the_file_of_a_message():
     assert file_name_of(SimpleNamespace()) == ""
 
 
-def test_names_are_the_same_when_they_are_the_same_letters():
+def test_names_are_the_same_when_they_are_made_of_the_same_letters_and_digits():
     assert same_name("a.mkv", "a.mkv")
-    assert same_name("Café.mkv", "Café.mkv")  # an accent written in one piece or in two
-    assert not same_name("a.mkv", "A.mkv") and not same_name("a.mkv", "a.mp4") and not same_name("a.mkv", "a .mkv")
+    assert same_name("Caf\u00e9.mkv", "Cafe\u0301.mkv")  # an accent written in one piece or in two
+    assert same_name("a.mkv", "A.mkv") and same_name("a b.mkv", " a   b .MKV")  # the capitals and the blanks do not count
+    assert same_name("Dragon Ball Super: Beerus - E02.mkv", "Dragon Ball Super Beerus - E02.mkv")  # nor does what the apps of Telegram do not show
+    assert same_name('Re:Zero? - 02 "x" <1>|*.mkv', "ReZero - 02 x 1.mkv")
+    assert same_name("\uff24ragon \uff10\uff12.mkv", "Dragon 02.mkv")  # (full-width letters and digits are the normal ones)
+    assert not same_name("a.mkv", "a.mp4") and not same_name("a.mkv", "b.mkv") and not same_name("E02.mkv", "E20.mkv")
+    assert not same_name("a.mkv", "a1.mkv") and not same_name("Dragon Ball", "Dragon Ball Z")
     assert not same_name("", "") and not same_name("", "a.mkv") and not same_name("a.mkv", "")
+    assert not same_name("...", "...") and not same_name(":.:", "") and not same_name("--", "!!")  # (no letter or digit is left of them)
 
 
 @pytest.mark.parametrize(
@@ -221,9 +228,11 @@ def test_names_are_the_same_when_they_are_the_same_letters():
         ("Café.mp4", "Café.mkv", True),  # ... and the accent written in one piece or in two
         ("a.avi", "a.avi", True),  # (any file is its own twin)
         ("a", "a", True),
-        ("a.mkv", "A.mkv", False),  # the name itself has to be the same, capitals and all
-        ("A.mp4", "a.mkv", False),
+        ("a.mkv", "A.mkv", True),  # the capitals, the blanks and the punctuation of a name do not count: its letters and digits do
+        ("A.mp4", "a.mkv", True),
+        ("Dragon Ball Super: Beerus - E02.mp4", "Dragon Ball Super Beerus - E02.mkv", True),  # (the app of a phone does not show the colon)
         ("a b.mp4", "a.mkv", False),
+        ("--.mp4", "!!.mkv", False),  # (no letter or digit is left of either name)
         ("a [Dual].mp4", "a.mkv", False),
         ("a.avi", "a.mkv", False),  # only these two are one another's twins
         ("a.mkv", "a.avi", False),
@@ -448,10 +457,67 @@ async def test_a_search_that_fails_after_a_search_without_a_hit_is_said(bot, acc
 async def test_only_a_file_with_that_name_counts(bot, account):
     account.in_channel(10, "[S01E05] Tokyo Revengers [1080p].avi", 1)  # another kind of file
     account.in_channel(11, "[S01E05] Tokyo Revengers [1080p] [Dual].mkv", 2)  # the search finds it, the name differs
-    account.in_channel(12, "[s01e05] tokyo revengers [1080p].mkv", 3)  # other capitals
     account.in_channel(13, "chat", 4, caption=NAME)  # the name is in the caption of a file with another name
     account.in_channel(14, "[S01E05] Tokyo Revengers [1080p].mp3", 5)  # (an audio file of the name is not its twin)
     assert await bot.find_same_name(DB, NAME) is None
+
+
+async def test_a_file_that_differs_by_a_letter_or_a_digit_is_not_the_file(bot, account):
+    account.in_channel(10, "[S01E05] Tokyo Revengers [1080p] 2.mkv", 1)  # a digit more
+    account.in_channel(11, "[S01E050] Tokyo Revengers [1080p].mkv", 2)  # (the search takes a word for the start of another one)
+    account.in_channel(12, "[S01E05] Tokyo Revengers2 [1080p].mkv", 3)
+    assert await bot.find_same_name(DB, NAME) is None
+
+
+async def test_the_capitals_and_blanks_of_a_file_name_do_not_matter(bot, account):
+    account.in_channel(10, "[s01e05]  TOKYO revengers [1080p] .mkv", 1)
+    assert await bot.find_same_name(DB, NAME) == 10
+
+
+async def test_a_file_whose_name_has_a_character_the_apps_do_not_show_is_found(bot, account):
+    """The app of a phone shows a file called *Dragon Ball Super: Beerus - E02.mkv* as *Dragon Ball Super Beerus - E02.mkv*: the name a person
+    reads is not always the name the file has, and a file of that name from long ago is the one that has to be found."""
+    account.in_channel(9, "Dragon Ball Super: Beerus - E02.mkv", 1, buttons=True)  # an old upload
+    account.in_channel(10, "Dragon Ball Super: Beerus - E03.mkv", 2)
+    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == 9
+    assert await bot.find_same_name(DB, "Dragon Ball Super: Beerus - E02.mkv") == 9
+    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E04.mkv") is None
+
+
+async def test_the_file_that_was_found_is_logged(bot, account, caplog):
+    account.in_channel(10, NAME, 1)
+    account.in_channel(11, "Dragon Ball Super: Beerus - E02.mkv", 2)
+    with caplog.at_level(logging.INFO, logger="bot.userbot"):
+        assert await bot.find_same_name(DB, NAME) == 10
+        assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == 11
+    lines = [r.getMessage() for r in caplog.records if r.name == "bot.userbot" and " is message " in r.getMessage()]
+    assert len(lines) == 2
+    assert "message 10 of channel" in lines[0] and "where the file is called" not in lines[0]
+    assert "message 11 of channel" in lines[1] and "where the file is called 'Dragon Ball Super: Beerus - E02.mkv'" in lines[1]
+
+
+async def test_what_the_search_found_is_logged_when_none_of_it_is_the_file(bot, account, caplog):
+    for number in range(1, 6):
+        account.in_channel(10 + number, f"[S01E05] Tokyo Revengers [1080p] {number}.mkv", number)  # (found by the search, another name)
+    with caplog.at_level(logging.INFO, logger="bot.userbot"):
+        assert await bot.find_same_name(DB, NAME) is None
+    text = caplog.text
+    assert "no file like" in text and "hits [5, 0, 5]" in text  # (the other extension has no hit)
+    assert "[1080p] 5.mkv" in text and "[1080p] 4.mkv" in text and "[1080p] 3.mkv" in text  # the first three, newest first
+    assert "[1080p] 2.mkv" not in text and "[1080p] 1.mkv" not in text
+
+
+async def test_a_hit_that_several_queries_find_is_named_once_in_the_log(bot, account, caplog):
+    account.in_channel(10, "[S01E05] Tokyo Revengers [1080p] 2.mkv", 1)  # (the name and the bare name both find it)
+    with caplog.at_level(logging.INFO, logger="bot.userbot"):
+        assert await bot.find_same_name(DB, NAME) is None
+    assert "hits [1, 0, 1]" in caplog.text and caplog.text.count("[1080p] 2.mkv") == 1
+
+
+async def test_a_search_without_any_hit_is_logged_as_that(bot, account, caplog):
+    with caplog.at_level(logging.INFO, logger="bot.userbot"):
+        assert await bot.find_same_name(DB, NAME) is None
+    assert "no file like" in caplog.text and "hits [0, 0, 0]" in caplog.text and "file names of the first hits []" in caplog.text
 
 
 async def test_the_newest_of_several_files_with_that_name_is_taken(bot, account):
@@ -626,6 +692,14 @@ async def test_a_message_with_another_file_name_is_left_alone(bot, account):
     with pytest.raises(UserbotError, match="does not hold a file with this name any more"):
         await swapped(bot, account)
     assert account.requests == [] and message.media.document.id == 2
+
+
+async def test_a_message_whose_file_name_has_a_character_the_apps_do_not_show_is_swapped(bot, account):
+    message = account.in_channel(11, "Dragon Ball Super: Beerus - E02.mkv", 2, buttons=True)  # (the name as the app shows it has no colon)
+    name = "Dragon Ball Super Beerus - E02.mkv"
+    account.handed(name, 50)
+    await swapped(bot, account, name=name)
+    assert message.media.document.id == 50 and message.id == 11 and message.file.name == name
 
 
 async def test_a_message_with_the_other_video_extension_of_the_name_is_swapped_too(bot, account):
