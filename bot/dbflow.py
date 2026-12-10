@@ -43,6 +43,13 @@ the post that has it, or ``Found: no``.
     one of 8 when a post has the episode, and "This file is already in the Database Channel" when no post is known.  Only the first check true
     (no such file, no userbot, or the userbot could not look): Yes works as in 8.  Neither true: the usual upload offer comes (with a line that
     says why when the userbot could not look).
+11. When an episode is replaced - the link of the post (8) or, with a post that has the episode, the file in place (10) - a message of its own asks
+    "Notify the channel's subscribers?" (Yes / No).  Yes writes "Announce the replaced episode" in the communication chat: the channel and the
+    title, the season and the episode of the renamed file (the details of a check), with ``Notify: yes``.  The channel post bot looks the post
+    that has the episode up by them and replies to it with a short notice - nothing here has to know that post - and answers "notice sent
+    successfully" or "notice failed: <reason>" (the same Ref / reply conventions).  A channel keeps one notice: whatever is posted in it or
+    replaced in it afterwards deletes the earlier one.  The channel post bot does that itself when it replaces a link; a swap never reaches it, so
+    No writes the same message with ``Notify: no`` for a swap (nothing is posted, the earlier notice is deleted).  Try again repeats the message.
 Guest admins are never asked anything (see ``App._offer_upload``).
 
 Nothing about a running upload or deletion is stored: the buttons carry what is needed, and a restart in the middle just leaves
@@ -71,7 +78,9 @@ log = logging.getLogger(__name__)
 PREFIX = "dbu"  # callback data: dbu:y:<chat>:<message>:<channel or 0> (Yes), dbu:n (No);
 #                 dbu:d:<copy>:<channel>:<post> (🗑 Delete post), dbu:dy:<copy>:<channel>:<post>:<that message> (Yes), dbu:dn (No);
 #                 dbu:r:<chat>:<message>:<channel>:<post> (Yes, replace the post that has the episode), dbu:rr:<copy>:<channel>:<post> (Try again);
-#                 dbu:m:<chat>:<message>:<file of the Database Channel>[:<channel>:<post>] (Yes, swap that file for the episode, with the userbot)
+#                 dbu:m:<chat>:<message>:<file of the Database Channel>[:<channel>:<post>] (Yes, swap that file for the episode, with the userbot);
+#                 dbu:q:<y|n>:<file of the Database Channel>:<channel>:<l|s> (Notify the channel's subscribers? Yes / No; l: the link was
+#                 replaced, s: the file was swapped)
 ACK_WAIT = 60.0  # seconds the channel post bot has to say "message received" before it counts as down
 RESULT_WAIT = 900.0  # ... and then to say whether the post was published (it waits at least 10 s for the Share URL button)
 DELETE_WAIT = 300.0  # ... or whether the post was deleted (it may be busy making another post first)
@@ -79,16 +88,20 @@ CHECK_ACK_WAIT = 20.0  # seconds it has to say "message received" to the check (
 CHECK_WAIT = 150.0  # ... and then to say what it found (it reads the channel for 80 seconds at the most)
 USERBOT_WAIT = 45.0  # seconds the userbot has to look for a file with the same name in the Database Channel (it logs in first, the first time)
 SWAP_WAIT = 180.0  # ... and to swap the file of a message for the episode (the file goes to its chat first)
+ANNOUNCE_WAIT = 300.0  # seconds the channel post bot has to say whether the notice is posted (it waits for its turn, then looks for the post for 80 s at the most)
 NOTICE_HEAD = "File uploaded to the Database Channel"
 DELETE_HEAD = "Delete the published post"
 CHECK_HEAD = "Check if the episode is already uploaded"
 REPLACE_HEAD = "Replace the link of the published post"
+ANNOUNCE_HEAD = "Announce the replaced episode"
 LINK_WAIT = 15.0
 CALLBACK_MAX = 64  # bytes of callback data Telegram accepts
 
 _SHARE_SHEET = re.compile(r"(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/share(?:/url)?\?(.*)$")
-_FAILED = re.compile(r"(?i)(?:publication|deletion|share\s+url|check|replacement)\s+failed\s*[:\-–]?[ \t]*(.*)")
-_SUCCESS = re.compile(r"(?i)post\s+(?:published|deleted|updated)\s+successfully|share\s+url\s+ready|episode\s+check\s+finished")
+_FAILED = re.compile(r"(?i)(?:publication|deletion|share\s+url|check|replacement|notice)\s+failed\s*[:\-–]?[ \t]*(.*)")
+_SUCCESS = re.compile(
+    r"(?i)post\s+(?:published|deleted|updated)\s+successfully|share\s+url\s+ready|episode\s+check\s+finished|notice\s+(?:sent\s+successfully|cleared)"
+)
 _RECEIVED = re.compile(r"(?i)message\s+received")
 _CHECKED = re.compile(r"(?i)episode\s+check\s+finished")
 
@@ -169,6 +182,24 @@ def replace_notice_text(*, channel: int, message: int, episode: str, file: str, 
     return "\n".join(
         [REPLACE_HEAD, f"Channel: {channel}", f"Message: {message}", f"Episode: {episode}", f"File: {file}", f"Post: {post_id}", f"Ref: {ref}"]
     )
+
+
+def announce_notice_text(*, channel: int, title: str, season: int, episode: str, notify: bool, file: str, ref: str) -> str:
+    """Tells the channel post bot an episode of a channel was replaced.  It looks the post that has the episode up by the title, the season and
+    the episode (as it does for a check) and, with ``notify``, replies to that post with a notice; without it only the channel's earlier notice
+    is deleted."""
+    return "\n".join(
+        [
+            ANNOUNCE_HEAD, f"Channel: {channel}", f"Title: {title}", f"Season: {season}", f"Episode: {episode}",
+            f"Notify: {'yes' if notify else 'no'}", f"File: {file}", f"Ref: {ref}",
+        ]
+    )
+
+
+def notify_data(answer: str, message: int, channel: int, kind: str) -> str:
+    """The data of the Yes (``y``) / No (``n``) button of "Notify the channel's subscribers?": the file of the Database Channel that is the episode
+    now (its name tells which episode), the channel, and how it was replaced (``l`` the link of the post, ``s`` the file in place)."""
+    return f"{PREFIX}:q:{answer}:{message}:{channel}:{kind}"
 
 
 @dataclass(frozen=True)
@@ -427,6 +458,76 @@ def replace_silent_text(name: str, seconds: float) -> str:
     )
 
 
+def notify_question_text(name: str, ask: Ask) -> str:
+    return "\n".join(
+        [
+            "🔔 <b>Notify the channel's subscribers?</b>",
+            _name(name),
+            f"🎞 Season {ask.season}, episode {esc(ask.episode)} was replaced.",
+            "The channel post bot replies to its post in the channel with a short notice, so the subscribers know it is the new version and can download it again.",
+            "ℹ️ The notice is deleted again when something new is posted in that channel or another episode of it is replaced.",
+        ]
+    )
+
+
+def _notes(reply: str) -> list:
+    """The ℹ️ lines of an answer of the channel post bot (what it did on the way, or noticed)."""
+    return [esc(clip(line.strip(), 200)) for line in (reply or "").splitlines() if line.strip().startswith("ℹ️")]
+
+
+def notified_text(name: str, reply: str) -> str:
+    """The notice is under the post of the episode: the channel, the post and the notice as the channel post bot reported them, and its notes."""
+    lines = ["✅ <b>The subscribers are notified</b>", _name(name)]
+    where = line_of("channel", reply)
+    if where:
+        lines.append(f"📣 {esc(clip(where, 80))}")
+    for label, what in (("post", "The post of the episode"), ("notice", "The notice under it")):
+        link = line_of(label, reply)
+        if re.fullmatch(r"https?://[^\s\"<>]+", link):
+            lines.append(f'📎 <a href="{esc(link)}">{what}</a>')
+    return "\n".join(lines + _notes(reply))
+
+
+def quiet_text(name: str = "", reply: str = "") -> str:
+    """Nobody is told.  When the channel post bot was asked to delete the channel's earlier notice, its notes say what became of it."""
+    return "\n".join(line for line in ["👍 <b>Okay, nobody is notified</b>", _name(name), *_notes(reply)] if line)
+
+
+def notify_failed_text(name: str, reason: str, yes: bool) -> str:
+    return "\n".join(
+        [
+            "❌ <b>The subscribers were not notified</b>" if yes else "❌ <b>The channel's earlier notice was not deleted</b>",
+            _name(name),
+            esc(clip(reason or "No reason was given.", 600)),
+            "The episode itself is replaced; only the notice is missing." if yes
+            else "Nobody is notified. The earlier notice stays until something new is posted in that channel or another episode of it is replaced.",
+        ]
+    )
+
+
+def notify_down_text(name: str, seconds: float, yes: bool) -> str:
+    return "\n".join(
+        [
+            "⚠️ <b>The channel post bot is down or not responding</b>",
+            _name(name),
+            f"It did not answer in the communication chat within {int(seconds)} seconds, so "
+            + ("the subscribers are not notified." if yes else "the channel's earlier notice was not deleted.")
+            + " The episode itself is replaced.",
+        ]
+    )
+
+
+def notify_silent_text(name: str, seconds: float, yes: bool) -> str:
+    return "\n".join(
+        [
+            "⚠️ <b>No word from the channel post bot</b>",
+            _name(name),
+            f"It got the message but did not say whether the {'notice is posted' if yes else 'earlier notice is deleted'} in {int(seconds // 60)} minutes. "
+            "Check the channel, then try again.",
+        ]
+    )
+
+
 def confirm_text(channel: int) -> str:
     return (
         "🗑 <b>Are you sure you want to delete this post?</b>\n"
@@ -511,6 +612,7 @@ class DbFlow:
         self.userbot = userbot if userbot is not None else make_userbot(cfg)  # looks for the same file in the Database Channel, and swaps it
         self.userbot_wait = USERBOT_WAIT
         self.swap_wait = SWAP_WAIT
+        self.announce_wait = ANNOUNCE_WAIT
         self.ack_wait = ack_wait
         self.result_wait = result_wait
         self.delete_wait = delete_wait
@@ -660,6 +762,9 @@ class DbFlow:
             return
         if action == "m":
             await self._on_swap(event, parts)
+            return
+        if action == "q":
+            await self._on_notify(event, parts)
             return
         if action == "n":
             await event.answer()
@@ -948,6 +1053,8 @@ class DbFlow:
         else:
             text, rows = replace_silent_text(name, self.result_wait), again
         await self._show(chat_id, msg_id, text, rows)
+        if verdict == "ok":
+            await self._ask_notify(chat_id, msg_id, name, copy_id, channel, "l")
 
     # ----------------------------------------------- swapping the file of the Database Channel (both checks true)
     async def _on_swap(self, event: Any, parts: list) -> None:
@@ -1020,6 +1127,8 @@ class DbFlow:
                 userbot.swap(self.cfg.db_channel, same, name=name, token=token, bot=username, caption=default_caption(name)), self.swap_wait
             )
             await self._show(chat_id, msg_id, swapped_text(name, same, channel_link(self.cfg.db_channel or 0, same), bool(lost), bool(channel and post)))
+            if channel and post:  # (without a post that has the episode there is nobody to tell)
+                await self._ask_notify(chat_id, msg_id, name, same, channel, "s")
         except asyncio.CancelledError:
             raise
         except asyncio.TimeoutError:
@@ -1038,6 +1147,128 @@ class DbFlow:
                     raise
                 except Exception as exc:  # noqa: BLE001 - at worst a message is left in the chat of the helper account
                     log.info("could not delete the helper message in the chat of the userbot: %s: %s", type(exc).__name__, exc)
+
+    # ------------------------------------------------------- telling the subscribers
+    async def _ask_notify(self, chat_id: int, shown: int, name: str, message: int, channel: int, kind: str) -> None:
+        """After a replacement: ask, in a message of its own under the result (``shown``), whether the channel's subscribers are told.  The data of
+        the buttons is all ``_on_notify`` needs.  Whatever goes wrong here, the replacement is done and shown: nothing is raised."""
+        ask = ask_about(name, channel)  # (the details of the episode: this is the question of a file that has a title and an episode)
+        yes, no = notify_data("y", message, channel, kind), notify_data("n", message, channel, kind)
+        if ask is None or message <= 0 or max(len(yes.encode()), len(no.encode())) > CALLBACK_MAX:
+            return
+        try:
+            await self.client.send_message(
+                chat_id, notify_question_text(name, ask), buttons=panels.to_buttons([[("✅ Yes, notify them", yes), ("❌ No", no)]]),
+                parse_mode="html", link_preview=False, reply_to=shown,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not ask whether to notify the subscribers: %s: %s", type(exc).__name__, exc)
+
+    async def _on_notify(self, event: Any, parts: list) -> None:
+        """"Notify the channel's subscribers?" (``q``): Yes (``y``) has the channel post bot post the notice; No (``n``) tells nobody - after a swap
+        the channel post bot hears about it as well (it deletes the channel's earlier notice), after a replaced link it knew already.  Try again
+        is the same button."""
+        try:
+            if len(parts) != 6 or parts[2] not in ("y", "n") or parts[5] not in ("l", "s"):
+                raise ValueError(parts)
+            message, channel = int(parts[3]), int(parts[4])
+            if message <= 0 or channel == 0:
+                raise ValueError(parts)
+        except ValueError:
+            await event.answer()
+            return
+        yes, kind = parts[2] == "y", parts[5]
+        if not yes and kind == "l":  # nothing to tell: the channel post bot deleted the earlier notice when it replaced the link
+            await event.answer()
+            await event.edit(quiet_text(), buttons=None, parse_mode="html")
+            return
+        key = (event.chat_id, event.message_id)
+        if key in self._busy:
+            await event.answer("I'm already on it…")
+            return
+        self._busy.add(key)
+        try:
+            await event.answer()
+            try:
+                await event.edit(processing_text(""), buttons=None, parse_mode="html")
+            except errors.MessageNotModifiedError:
+                pass
+        except BaseException:
+            self._busy.discard(key)
+            raise
+        self._spawn(self._run_notify(key, yes, message, channel, kind))
+
+    async def _run_notify(self, key: Tuple[int, int], yes: bool, message: int, channel: int, kind: str) -> None:
+        """Tell the channel post bot which episode of which channel was replaced (the title, the season and the episode of the file of ``message``
+        in the Database Channel) and whether to post the notice, and show how it went."""
+        chat_id, msg_id = key
+        name = ""
+        flow: Optional[Flow] = None
+        again = [[("🔁 Try again", notify_data("y" if yes else "n", message, channel, kind)), ("✖ Close", "x:close")]]
+        try:
+            msg = await self.client.get_messages(self.cfg.db_channel, ids=message)
+            if msg is None or getattr(msg, "file", None) is None:
+                await self._show(
+                    chat_id, msg_id, "❌ <b>That file is not in the Database Channel anymore</b>\nIt was deleted there, so I cannot tell which episode it is."
+                )
+                return
+            name = getattr(msg.file, "name", None) or ""
+            ask = ask_about(name, channel)
+            if ask is None:
+                await self._show(
+                    chat_id, msg_id,
+                    "\n".join(
+                        line for line in ["⚠️ <b>The subscribers were not notified</b>", _name(name), "I cannot tell the title and the episode number from the file name."] if line
+                    ),
+                )
+                return
+            flow = Flow(ref=secrets.token_hex(3))
+            self.flows[flow.ref] = flow  # before the notice goes out, so that no answer can come back too early
+            await self._show(chat_id, msg_id, processing_text(name, "⏳ Waiting for the channel post bot…"))
+            try:
+                note = await self.client.send_message(
+                    self.cfg.comm_chat,
+                    announce_notice_text(channel=channel, title=ask.title, season=ask.season, episode=ask.episode, notify=yes, file=name, ref=flow.ref),
+                    parse_mode=None, link_preview=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not write in the communication chat: %s: %s", type(exc).__name__, exc)
+                await self._show(
+                    chat_id, msg_id,
+                    f"⚠️ <b>I could not write in the communication chat</b>\n{_name(name)}\n{_why(exc)}\nNobody was told. Is the bot a member of that chat?",
+                    again,
+                )
+                return
+            flow.notice_id = _id_of(note) or 0
+
+            async def got_it() -> None:
+                doing = "looking for the post of the episode…" if yes else "deleting the channel's earlier notice…"
+                await self._show(chat_id, msg_id, processing_text(name, f"📥 The channel post bot got it and is {doing}"))
+
+            verdict, reply = await self._answers(flow, got_it, self.announce_wait)
+            rows = None
+            if verdict == "ok":
+                text = notified_text(name, reply) if yes else quiet_text(name, reply)
+            elif verdict == "fail":
+                text, rows = notify_failed_text(name, classify(reply)[1], yes), again
+            elif verdict == "down":
+                text, rows = notify_down_text(name, self.ack_wait, yes), again
+            else:
+                text, rows = notify_silent_text(name, self.announce_wait, yes), again
+            await self._show(chat_id, msg_id, text, rows)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            log.exception("telling the subscribers went wrong")
+            await self._show(chat_id, msg_id, "\n".join(line for line in ["❌ <b>Something went wrong</b>", _name(name), _why(exc)] if line), again)
+        finally:
+            self._busy.discard(key)
+            if flow is not None:
+                self.flows.pop(flow.ref, None)
 
     # ------------------------------------------------------- only the Share URL
     async def _on_link(self, event: Any, parts: list) -> None:

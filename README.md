@@ -27,7 +27,7 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 | File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension stays the same, except that an **`.mp4` goes out as an `.mkv`** (a real one, see *MP4 files become MKV*) |
 | Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself: its menu has **Set thumbnail**, where you pick the format) |
 | Metadata and tracks | **Default metadata** (`/metadata` panel): titles to write into the files, and **Keep Audio / Keep Subtitle**, which keeps only the listed tracks, in your order (stream copy, nothing is re-encoded). A format copies it with one tap: **Apply default metadata** |
-| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel (`.mkv` or `.mp4`) is found by the userbot and swapped in place, whatever the post check says (see *The userbot*) |
+| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel (`.mkv` or `.mp4`) is found by the userbot and swapped in place, whatever the post check says (see *The userbot*). After either kind of replacement it asks whether to **notify the channel's subscribers** (see *Telling the subscribers*) |
 | Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles", and a *Signs & Songs* track does not count), see *Track report* |
 | Episode order | `/sequence` → send files in any order → `/sort`: they come back in episode order (season, then episode, then quality), with the **missing** and **repeated** episodes listed. After a batch of renames the bot also offers to do this by itself (**Yes / No / Send more**), and puts the text messages you sent among the files back in their places if you want |
 | Inspect | `/check` (what the bot reads from a name and caption), `/tracks`, `/mediainfo` (everything MediaInfo can read, on a **Telegraph page**), `/dc` (the data center a file is stored on) |
@@ -302,7 +302,7 @@ can be told from one that was not found.
 
 | Posted in the channel? (first check) | Same file name in the Database Channel? (second check) | **Yes** does |
 |---|---|---|
-| yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post and the channel post bot are not touched |
+| yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post is not touched, and the channel post bot hears of it only if you then choose to notify the subscribers (see *Telling the subscribers*) |
 | yes | no (no such file, no userbot, or the userbot could not look: the message says why) | **Replace the link**, as above: upload as a new post, the channel post bot swaps the link of the button |
 | no (or not asked: no Channel, no episode number; or the first check could not be made) | yes | **The swap**, the same one. The question reads *♻️ This file is already in the Database Channel* (no post is spoken of: none is known), and the channel post bot is told nothing; **No** works as above |
 | no (as above) | no (no such file, no userbot, or the userbot could not look: the message says why) | the usual *Upload this episode…* question |
@@ -323,6 +323,40 @@ Notes: the second check relies on Telegram's search by file name in the channel:
 the bare name) and takes the **newest** file of the first search that finds one with that exact name (or its `.mkv` / `.mp4` twin). A user account cannot set
 inline buttons, so after a swap Telegram may take the file store's **🔁 Share URL** button off that message; the link still works and the result message says so
 when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way and nothing is searched in the Database Channel.
+
+#### Telling the subscribers after a replacement
+
+When an episode was **replaced** - its link on the post (*Link replaced*) or, with a post that has the episode, its file in the Database Channel
+(*Replaced in the Database Channel*) - the bot asks in a message of its own, under the result:
+
+> 🔔 **Notify the channel's subscribers?** (the file, *Season 2, episode 22 was replaced*) **[✅ Yes, notify them] [❌ No]**
+
+* **Yes** → the message shows *Processing…*; the bot reads the file name of the file in the Database Channel and writes this in the communication chat.
+  It does not have to know the post: the **channel post bot finds it** in the channel by these details, the way it does for the check:
+
+  ```
+  Announce the replaced episode
+  Channel: -1001234567890
+  Title: Black Clover
+  Season: 2
+  Episode: 22
+  Notify: yes
+  File: [S02E22] Black Clover [1080p].mkv
+  Ref: 9a8b7c
+  ```
+
+  `Channel` is the Channel of the format; `Title`, `Season` and `Episode` are read from the **renamed** file name (no season in the name means season 1).
+  The channel post bot answers *message received*, then **Notice sent successfully** (with the post it replied to and the notice) or **Notice failed**
+  with the reason (for instance: no post has that episode). The message shows which, and **🔁 Try again** repeats it.
+* The notice is a **reply to the post** of the episode in the channel, so the subscribers get a notification; its words are the channel post bot's
+  (`REPLACED_NOTICE` there). A channel has **one notice at a time**: it is deleted when something new is posted in that channel, or when another episode
+  of it is replaced. The channel post bot does that itself for a post it publishes and for a link it replaces; a file swapped here never reaches it, so:
+* **No** after a replaced link: nobody is notified and nothing is written. **No** after a swap writes the same message with `Notify: no`: nothing is
+  posted, and the channel post bot only deletes the channel's earlier notice (it answers *Notice cleared*, or *Notice failed* when the old one cannot be
+  deleted; **🔁 Try again** repeats it).
+* The question is **not asked** when no post is known to have the episode (a swap of a file that no post has), when the file name has no title or no
+  episode number, or when the replacement failed; guest admins never get it. The channel post bot has to be a version that knows
+  `Announce the replaced episode` (its README); an older one never answers and the message says it is down or not responding after 60 seconds.
 
 #### Track report
 
@@ -711,6 +745,7 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename** or a manual format. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |
 | No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. Reading starts after the episode is sent, so it can take a moment on a big mp4 |
 | *The upload to the Database Channel failed* | The bot must be an admin of the Database Channel and allowed to post there; the message shows Telegram's reason. **Try again** repeats it |
+| *The subscribers were not notified* | The message names the reason. *I could not find episode…* means the channel post bot found no post for the title, season and episode of the renamed file (see *Is it posted already?*). *Down or not responding*: it has to be the version that knows `Announce the replaced episode`. **🔁 Try again** asks again; the episode itself is replaced already |
 | *The channel post bot is down or not responding* | Is it running and in the communication chat? In @BotFather turn on **Bot-to-Bot Communication Mode** for both bots, and check `CHANNEL_POST_BOT_ID`. The episode is already in the Database Channel |
 | `/mediainfo` sends a `.txt` file | Telegraph could not be reached or refused the page; the message says why. The file has the same report |
 | The Space build fails at `pip install` | TDLib comes as the `tdjson` wheel (a prebuilt library) that `Pytdbot` uses; both are pinned in `requirements.txt`. The image (Python 3.12) has no compiler, so every dependency needs a `cp312` `manylinux` wheel: if pip says there is no matching distribution, or starts building something, check on PyPI that the pin you changed lists one. The Dockerfile installs with `--prefer-binary`, so a release that ships only source never wins over an older one with wheels |
@@ -725,7 +760,7 @@ pip install -r requirements.txt
 export API_ID=… API_HASH=… BOT_TOKEN=… OWNER_ID=…     # needs ffmpeg + ffprobe on PATH
 python -m bot
 
-pip install -r requirements-dev.txt && pytest          # 1600+ tests, no network needed
+pip install -r requirements-dev.txt && pytest          # 2400+ tests, no network needed
 ```
 
 `pymediainfo` brings its own MediaInfo library. For `/speed` locally, install Ookla's CLI as `ookla-speedtest` (or set
