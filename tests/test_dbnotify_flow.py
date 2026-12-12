@@ -10,14 +10,14 @@ import pytest
 from bot import dbflow
 from bot.dbflow import (
     Ask, announce_notice_text, classify, notified_text, notify_data, notify_failed_text, notify_down_text, notify_question_text,
-    notify_silent_text, quiet_text, swapped_text,
+    notify_silent_text, quiet_text, swapped_many_text, swapped_text,
 )
 from bot.errors import UserbotError
 
 from .appkit import GUEST, OWNER, STRANGER, click
-from .test_dbcheck_flow import POST, YES, says, shown, updated_reply
+from .test_dbcheck_flow import POST, YES, missing_reply, says, shown, updated_reply
 from .test_dbflow import COMM, DB, NAME, SHOW, make_guest, notices, ref_of, the_notice, wait_for
-from .test_dbswap_flow import DB_LINK, SAME, FakeUserbot, swapped_via_yes, swapped_without_a_post
+from .test_dbswap_flow import DB_LINK, SAME, SHORT, TWIN, TWIN_LINK, FakeUserbot, swapped_several, swapped_via_yes, swapped_without_a_post
 from .tgfakes import FakeMessage, document_message, flat_buttons
 
 COPY = 3001  # the episode's copy in the Database Channel after "replace the link": the first file this bot sends there
@@ -162,6 +162,36 @@ async def test_a_swap_that_failed_asks_nothing_until_try_again_works(chk, ub):
     assert last(chk)[1] == swapped_text(NAME, SAME, DB_LINK) and len(asked(chk)) == 1
 
 
+async def test_several_swapped_files_ask_one_question(chk, ub):
+    await swapped_several(chk, ub)
+    (_mid, text, kw), = asked(chk)
+    assert text == QUESTION and kw["reply_to"] == 2001 and kw["parse_mode"] == "html" and kw["link_preview"] is False
+    assert flat_buttons(kw["buttons"]) == [("✅ Yes, notify them", SWAP_YES), ("❌ No", SWAP_NO)]  # (the buttons name the newest of the files)
+    assert last(chk)[1] == swapped_many_text(NAME, [(SAME, DB_LINK), (TWIN, TWIN_LINK)]) and last(chk)[2] == []
+    assert len(notices(chk)) == 1  # (only the check: the swap does not reach the channel post bot)
+
+
+async def test_several_swapped_files_without_a_post_ask_nothing(chk, ub):
+    await swapped_several(chk, ub, data=SHORT, reply=missing_reply)
+    assert last(chk)[1] == swapped_many_text(NAME, [(SAME, DB_LINK), (TWIN, TWIN_LINK)], post=False) and asked(chk) == []
+
+
+async def test_files_swapped_only_in_part_ask_nothing_until_try_again_has_swapped_all(chk, ub):
+    ub.swap_errors[TWIN] = UserbotError("no")
+    await swapped_several(chk, ub)
+    assert last(chk)[1].startswith("⚠️ <b>Not all the files were replaced</b>") and asked(chk) == []  # (one of them is the old file still)
+    ub.swap_errors.clear()
+    await click(chk, OWNER, dbflow.swap_data(OWNER, 555, SAME, SHOW, 57), msg_id=2001)
+    await chk.flow.idle()
+    assert last(chk)[1] == swapped_many_text(NAME, [(SAME, DB_LINK), (TWIN, TWIN_LINK)]) and len(asked(chk)) == 1
+
+
+async def test_files_that_were_all_refused_ask_nothing(chk, ub):
+    ub.swap_error = UserbotError("no")
+    await swapped_several(chk, ub)
+    assert last(chk)[1].startswith("❌ <b>The files were not replaced</b>") and asked(chk) == []
+
+
 async def test_try_again_of_the_link_asks_too(chk):
     copy_of(chk)
     await click(chk, OWNER, f"dbu:rr:{COPY}:{SHOW}:57", msg_id=2001)
@@ -242,6 +272,18 @@ async def test_yes_after_a_swap_gives_the_same_details(chk, ub):
     assert text.splitlines()[:7] == [
         "Announce the replaced episode", f"Channel: {SHOW}", "Title: Tokyo Revengers", "Season: 1", "Episode: 05", "Notify: yes", f"File: {NAME}"
     ]
+    assert last(chk)[1].startswith("✅ <b>The subscribers are notified</b>") and last(chk)[3] == qid
+
+
+async def test_yes_after_several_swapped_files_tells_the_channel_post_bot_once(chk, ub):
+    await swapped_several(chk, ub)
+    copy_of(chk, mid=SAME)  # (the newest of the files: the details are read from it)
+    (qid, _text, _kw), = asked(chk)
+    _cb, _nid, text, _kw, _ref = await pressed(chk, SWAP_YES, qid, ACK_YES, sent_reply)
+    assert text.splitlines()[:7] == [
+        "Announce the replaced episode", f"Channel: {SHOW}", "Title: Tokyo Revengers", "Season: 1", "Episode: 05", "Notify: yes", f"File: {NAME}"
+    ]
+    assert len(notices(chk)) == 2 and (DB, SAME) in chk.client.get_calls  # (the check, and one notice for the episode: it has several files)
     assert last(chk)[1].startswith("✅ <b>The subscribers are notified</b>") and last(chk)[3] == qid
 
 

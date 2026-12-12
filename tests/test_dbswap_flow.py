@@ -12,7 +12,9 @@ import pytest
 
 from bot import dbflow
 from bot.config import load_config
-from bot.dbflow import DbFlow, channel_link, default_caption, make_userbot, replace_question_text, swap_data, swap_failed_text, swapped_text
+from bot.dbflow import (
+    DbFlow, channel_link, default_caption, make_userbot, replace_question_text, swap_data, swap_failed_text, swap_some_text, swapped_many_text, swapped_text,
+)
 from bot.errors import UserbotError
 
 from .appkit import OWNER, STRANGER, click, env_for
@@ -45,6 +47,19 @@ QUESTION_FILE = (  # no post has the episode, but the same file is in the Databa
     "Do you want to replace it with this file? That file is swapped in place, so its link stays the same; nothing else changes."
 )
 BUTTONS_FILE = [("✅ Yes, replace it", SHORT), ("❌ No", NO)]
+TWIN, OLDEST = 250, 100  # more files with the same name in the Database Channel, both older than SAME
+TWIN_LINK, OLDEST_LINK = "https://t.me/c/2000000001/250", "https://t.me/c/2000000001/100"
+BOTH = [(SAME, DB_LINK), (TWIN, TWIN_LINK)]  # (message id, link), newest first
+ALL_THREE = [*BOTH, (OLDEST, OLDEST_LINK)]
+QUESTION_TWO = (  # two files in the Database Channel have the name
+    "♻️ <b>This episode is already uploaded in the channel</b>\n"
+    f"<code>{NAME}</code>\n"
+    "🎞 Season 1, episode 05 - in <b>Black Clover Season 2</b>\n"
+    f'📎 <a href="{POST}">The post</a>\n'
+    "🔘 Its button: <b>Download Episode 05</b>\n"
+    f'🗂 The same file is in the Database Channel 2 times: <a href="{DB_LINK}">message {SAME}</a> and <a href="{TWIN_LINK}">message {TWIN}</a>\n'
+    "Do you want to replace all 2 of them with this file? Each one is swapped in place, so the button keeps its link; nothing else changes."
+)
 LOOK_FAILED = "ℹ️ The userbot could not look for this file in the Database Channel, so I do not know whether it is there already: "
 
 
@@ -53,14 +68,16 @@ class FakeUserbot:
 
     def __init__(self):
         self.enabled = True
-        self.files = {}  # file name -> message of the Database Channel that has a file with that name
+        self.files = {}  # file name -> the message (or the list of messages) of the Database Channel that has a file with that name
         self.searches = []
         self.swaps = []
         self.closed = 0
         self.search_error = None
         self.account_error = None
         self.swap_error = None
+        self.swap_errors = {}  # message id -> the error that swapping this message raises (the others are swapped)
         self.buttons_lost = False
+        self.lost = set()  # messages whose buttons Telegram takes off with the edit
         self.gate = None  # an Event the swap waits for
         self.entered = asyncio.Event()
 
@@ -68,7 +85,8 @@ class FakeUserbot:
         self.searches.append((channel, name))
         if self.search_error is not None:
             raise self.search_error
-        return self.files.get(name)
+        found = self.files.get(name) or []
+        return sorted(found if isinstance(found, (list, tuple)) else [found], reverse=True)  # (newest first, as the userbot gives them)
 
     async def account_id(self):
         if self.account_error is not None:
@@ -82,7 +100,9 @@ class FakeUserbot:
             await self.gate.wait()
         if self.swap_error is not None:
             raise self.swap_error
-        return self.buttons_lost
+        if message_id in self.swap_errors:
+            raise self.swap_errors[message_id]
+        return self.buttons_lost or message_id in self.lost
 
     async def close(self):
         self.closed += 1
@@ -117,6 +137,15 @@ async def only_the_file(chk, ub, reply=missing_reply, **kw):
 
 async def swapped_without_a_post(chk, ub, data=SHORT):
     await only_the_file(chk, ub)
+    cb = await click(chk, OWNER, data, msg_id=2001)
+    await chk.flow.idle()
+    return cb
+
+
+async def swapped_several(chk, ub, files=(SAME, TWIN), data=SWAP, reply=found_reply):
+    """The Database Channel has more than one file with the name: the question names them all, and Yes swaps all of them."""
+    ub.files[NAME] = list(files)
+    await answered(chk, reply)
     cb = await click(chk, OWNER, data, msg_id=2001)
     await chk.flow.idle()
     return cb
@@ -466,6 +495,94 @@ def test_what_is_said_when_the_swap_failed():
     assert len(swap_failed_text(NAME, "y" * 900).splitlines()[2]) <= 600
 
 
+def test_the_question_names_every_file_with_that_name():
+    ask, found = dbflow.ask_about(NAME, SHOW), dbflow.read_check(found_reply("x"))[0]
+    two = replace_question_text(NAME, ask, found, SAME, "", DB_LINK, [(TWIN, TWIN_LINK)])
+    assert two == QUESTION_TWO
+    three = replace_question_text(NAME, ask, found, SAME, "", DB_LINK, [(TWIN, TWIN_LINK), (OLDEST, OLDEST_LINK)]).splitlines()
+    assert three[:-2] == QUESTION_TWO.splitlines()[:-2]  # (what is said of the post is the same)
+    assert three[-2] == (
+        f'🗂 The same file is in the Database Channel 3 times: <a href="{DB_LINK}">message {SAME}</a>, '
+        f'<a href="{TWIN_LINK}">message {TWIN}</a> and <a href="{OLDEST_LINK}">message {OLDEST}</a>'
+    )
+    assert three[-1].startswith("Do you want to replace all 3 of them with this file?")
+    assert replace_question_text(NAME, ask, found, SAME, "", DB_LINK, []) == replace_question_text(NAME, ask, found, SAME, "", DB_LINK)  # (one file: as it was)
+
+
+def test_the_question_names_every_file_with_that_name_when_no_post_has_the_episode():
+    ask = dbflow.ask_about(NAME, SHOW)
+    assert replace_question_text(NAME, ask, None, SAME, "ℹ️ x", DB_LINK, [(TWIN, TWIN_LINK)]).splitlines() == [
+        "♻️ <b>This file is already in the Database Channel</b>",
+        f"<code>{NAME}</code>",
+        "🎞 Season 1, episode 05",
+        f'🗂 The same file is in the Database Channel 2 times: <a href="{DB_LINK}">message {SAME}</a> and <a href="{TWIN_LINK}">message {TWIN}</a>',
+        "ℹ️ x",
+        "Do you want to replace all 2 of them with this file? Each one is swapped in place, so their links stay the same; nothing else changes.",
+    ]
+
+
+def test_a_long_list_of_files_is_cut_in_the_texts():
+    many = [(number, "") for number in range(100, 88, -1)]  # 12 messages
+    shown_ones = ", ".join(f"message {number}" for number in range(100, 92, -1))  # the first 8
+    assert swapped_many_text(NAME, many).splitlines()[2] == f"🗂 All 12 files of this name are this episode now (default caption): {shown_ones} and 4 more."
+    assert f"12 times: {shown_ones} and 4 more\n" in replace_question_text(NAME, None, None, 100, "", "", many[1:]) + "\n"
+    assert dbflow.SHOWN_MESSAGES == 8
+    eight = [(number, "") for number in range(8, 0, -1)]
+    assert swapped_many_text(NAME, eight).splitlines()[2].endswith("message 2 and message 1.")  # (exactly as many as are named: not cut)
+
+
+def test_what_is_said_when_several_files_are_swapped():
+    assert swapped_many_text(NAME, BOTH) == (
+        "✅ <b>Replaced in the Database Channel</b>\n"
+        f"<code>{NAME}</code>\n"
+        f'🗂 All 2 files of this name are this episode now (default caption): <a href="{DB_LINK}">message {SAME}</a> and <a href="{TWIN_LINK}">message {TWIN}</a>.\n'
+        "Their links are the same as before, so the post keeps working; the post was not touched."
+    )
+    assert swapped_many_text(NAME, BOTH, post=False).splitlines()[-1] == "Their links are the same as before, so whatever points to them keeps working."
+    lost = swapped_many_text(NAME, ALL_THREE, [(SAME, DB_LINK), (OLDEST, OLDEST_LINK)])
+    assert lost.splitlines()[-1] == (
+        f'⚠️ Telegram took the buttons off <a href="{DB_LINK}">message {SAME}</a> and <a href="{OLDEST_LINK}">message {OLDEST}</a> with the edit '
+        "(a user account cannot set buttons). The links still work."
+    )
+    assert "Telegram took the buttons" not in swapped_many_text(NAME, ALL_THREE)
+
+
+def test_what_is_said_when_only_some_of_the_files_were_swapped():
+    failed = [(TWIN, TWIN_LINK, "no"), (OLDEST, OLDEST_LINK, "no")]
+    assert swap_some_text(NAME, [(SAME, DB_LINK)], failed).splitlines() == [
+        "⚠️ <b>Not all the files were replaced</b>",
+        f"<code>{NAME}</code>",
+        f'🗂 Replaced (1 of 3): <a href="{DB_LINK}">message {SAME}</a>',
+        f'❌ <a href="{TWIN_LINK}">message {TWIN}</a> and <a href="{OLDEST_LINK}">message {OLDEST}</a>: no',  # (one reason: one line)
+        "The post was not touched. Try again goes through all of them once more; the ones that are done stay as they are.",
+    ]
+    lines = swap_some_text(NAME, [(SAME, DB_LINK)], [(TWIN, TWIN_LINK, "one"), (OLDEST, OLDEST_LINK, "two")], [(SAME, DB_LINK)]).splitlines()
+    assert lines[3:5] == [f'❌ <a href="{TWIN_LINK}">message {TWIN}</a>: one', f'❌ <a href="{OLDEST_LINK}">message {OLDEST}</a>: two']
+    assert lines[5].startswith(f'⚠️ Telegram took the buttons off <a href="{DB_LINK}">message {SAME}</a> with the edit') and len(lines) == 7
+
+
+def test_what_is_said_when_none_of_the_files_was_swapped():
+    assert swap_some_text(NAME, [], [(SAME, DB_LINK, "no"), (TWIN, TWIN_LINK, "no")]).splitlines() == [
+        "❌ <b>The files were not replaced</b>",
+        f"<code>{NAME}</code>",
+        f'❌ <a href="{DB_LINK}">message {SAME}</a> and <a href="{TWIN_LINK}">message {TWIN}</a>: no',
+        "The post was not touched.",
+    ]
+
+
+def test_the_reasons_a_file_was_not_swapped_are_clipped_escaped_and_few():
+    lines = swap_some_text(NAME, [], [(1, "", "<x> & y"), (2, "", "z" * 900)]).splitlines()
+    assert lines[2] == "❌ message 1: &lt;x&gt; &amp; y" and len(lines[3]) <= len("❌ message 2: ") + 300
+    assert swap_some_text(NAME, [], [(1, "", "")]).splitlines()[2] == "❌ message 1: No reason was given."
+    six = swap_some_text(NAME, [], [(number, "", f"reason {number}") for number in range(1, 7)]).splitlines()
+    assert six[2:6] == [f"❌ message {number}: reason {number}" for number in range(1, 5)]
+    assert six[6] == "❌ … and 2 more, for other reasons." and six[-1] == "The post was not touched." and len(six) == 8
+    four = swap_some_text(NAME, [], [(number, "", f"reason {number}") for number in range(1, 5)]).splitlines()
+    five = swap_some_text(NAME, [], [(number, "", f"reason {number}") for number in range(1, 6)]).splitlines()
+    assert len(four) == 7 and "more" not in "\n".join(four)  # (four reasons are all said)
+    assert five[6] == "❌ … and 1 more, for other reasons." and len(five) == 8
+
+
 # ---------------------------------------------------------------------------
 # Yes: the file is swapped
 # ---------------------------------------------------------------------------
@@ -764,6 +881,190 @@ async def test_a_button_that_is_not_one_of_ours_does_nothing(chk, ub, data):
     chk.client.messages[555] = document_message(NAME, 10, mid=555)
     cb = await click(chk, OWNER, data, msg_id=2001)
     assert cb.answers == [(None, False)] and cb.edits == [] and ub.swaps == [] and not chk.client.files and chk.flow._busy == set()
+
+
+# ---------------------------------------------------------------------------
+# several files with the name: all of them are swapped
+# ---------------------------------------------------------------------------
+
+
+async def test_the_question_names_every_file_with_that_name_and_yes_swaps_them_all(chk, ub):
+    ub.files[NAME] = [TWIN, SAME]
+    await answered(chk, found_reply)
+    entity, text, buttons, message = shown(chk)
+    assert (entity, message) == (OWNER, 2001) and text == QUESTION_TWO
+    assert buttons == BUTTONS_SWAP  # (the button names the newest: the others are looked for again when it is pressed)
+    assert not chk.client.files and chk.client.deleted == [] and ub.swaps == [] and ub.searches == [(DB, NAME)]  # nothing happens before Yes
+
+
+async def test_the_question_of_a_file_in_no_post_names_every_file_too(chk, ub):
+    ub.files[NAME] = [SAME, TWIN]
+    await answered(chk, missing_reply)
+    assert shown(chk)[1] == (
+        "♻️ <b>This file is already in the Database Channel</b>\n"
+        f"<code>{NAME}</code>\n"
+        "🎞 Season 1, episode 05\n"
+        f'🗂 The same file is in the Database Channel 2 times: <a href="{DB_LINK}">message {SAME}</a> and <a href="{TWIN_LINK}">message {TWIN}</a>\n'
+        "Do you want to replace all 2 of them with this file? Each one is swapped in place, so their links stay the same; nothing else changes."
+    )
+    assert shown(chk)[2] == BUTTONS_FILE
+
+
+async def test_yes_swaps_every_file_with_that_name_newest_first(chk, ub):
+    cb = await swapped_several(chk, ub, [OLDEST, SAME, TWIN])
+    assert cb.answers == [(None, False)] and cb.edits[0][0] == dbflow.processing_text("")
+    (target, episode, kw), = chk.client.files  # one helper for all of them
+    assert target == USERBOT_ID and episode.id == 555 and episode.file.name == NAME
+    token = kw["caption"]
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN, OLDEST]
+    assert all(swap == {"channel": DB, "message": swap["message"], "name": NAME, "token": token, "bot": "RenameBot", "caption": CAPTION} for swap in ub.swaps)
+    entity, text, buttons, message = shown(chk)
+    assert (entity, message, buttons) == (OWNER, 2001, []) and text == swapped_many_text(NAME, ALL_THREE)
+    assert chk.client.deleted == [(USERBOT_ID, [3001])] and not chk.client.forwarded  # (the helper is deleted once, nothing was uploaded)
+    assert len(notices(chk)) == 1  # (the check, and nothing else: the post has no change to make)
+    assert chk.flow._busy == set() and chk.flow.flows == {}
+
+
+async def test_the_message_shows_which_of_the_files_it_is_at(chk, ub):
+    await swapped_several(chk, ub)
+    steps = [text for _entity, text, _kw in chk.client.edited[1:]]
+    assert steps == [
+        dbflow.processing_text(NAME, "⏳ Sending the file to the userbot's chat…"),
+        dbflow.processing_text(NAME, "✅ The file is in the userbot's chat", "⏳ The userbot is replacing the files (1 of 2)…"),
+        dbflow.processing_text(NAME, "✅ The file is in the userbot's chat", "⏳ The userbot is replacing the files (2 of 2)…"),
+        swapped_many_text(NAME, BOTH),
+    ]
+
+
+async def test_several_files_are_swapped_when_no_post_has_the_episode_too(chk, ub):
+    await swapped_several(chk, ub, [SAME, TWIN], SHORT, missing_reply)
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN]
+    assert shown(chk)[1] == swapped_many_text(NAME, BOTH, post=False) and "post" not in shown(chk)[1].replace("Database Channel", "").lower()
+
+
+async def test_the_files_are_looked_for_again_when_yes_is_pressed(chk, ub):
+    ub.files[NAME] = [SAME]
+    await answered(chk, found_reply)
+    assert shown(chk)[1] == QUESTION_SWAP  # (the question names one file)
+    ub.files[NAME] = [SAME, TWIN]  # (and then another one is uploaded)
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await chk.flow.idle()
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN] and shown(chk)[1] == swapped_many_text(NAME, BOTH)
+    assert ub.searches == [(DB, NAME), (DB, NAME)]  # (when the question was asked, and when Yes was pressed)
+
+
+async def test_a_file_that_is_gone_when_yes_is_pressed_is_not_swapped(chk, ub):
+    ub.files[NAME] = [SAME, TWIN]
+    await answered(chk, found_reply)
+    ub.files[NAME] = [SAME]
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await chk.flow.idle()
+    assert [swap["message"] for swap in ub.swaps] == [SAME] and shown(chk)[1] == swapped_text(NAME, SAME, DB_LINK)  # (one file: said as one)
+
+
+@pytest.mark.parametrize("now", [[TWIN], []])
+async def test_the_file_the_button_names_is_tried_even_when_the_search_leaves_it_out_now(chk, ub, now):
+    ub.files[NAME] = [SAME, TWIN]
+    await answered(chk, found_reply)
+    ub.files[NAME] = now  # (the swap itself finds out whether that message still has the file)
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await chk.flow.idle()
+    assert [swap["message"] for swap in ub.swaps] == [SAME, *now]
+    assert shown(chk)[1] == (swapped_many_text(NAME, BOTH) if now else swapped_text(NAME, SAME, DB_LINK))
+
+
+async def test_a_search_that_fails_when_yes_is_pressed_is_said_and_nothing_is_sent(chk, ub):
+    await both_true(chk, ub)
+    ub.search_error = UserbotError("Telegram asks the userbot to wait 30 seconds.")
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await chk.flow.idle()
+    assert shown(chk)[1] == swap_failed_text(NAME, "Telegram asks the userbot to wait 30 seconds.") and shown(chk)[2] == [*TRY_AGAIN, *OTHER_WAY]
+    assert not chk.client.files and ub.swaps == [] and chk.client.deleted == [] and chk.flow._busy == set()  # (a part of the files must not be swapped)
+
+
+async def test_a_file_that_cannot_be_swapped_does_not_stop_the_others(chk, ub):
+    ub.swap_errors[TWIN] = UserbotError("Telegram refused the userbot (MessageIdInvalidError).")
+    await swapped_several(chk, ub, [SAME, TWIN, OLDEST])
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN, OLDEST]  # (all three were tried)
+    entity, text, buttons, message = shown(chk)
+    assert message == 2001 and text == swap_some_text(NAME, [(SAME, DB_LINK), (OLDEST, OLDEST_LINK)], [(TWIN, TWIN_LINK, str(ub.swap_errors[TWIN]))])
+    assert "Replaced (2 of 3)" in text and buttons == [*TRY_AGAIN, *OTHER_WAY]
+    assert chk.client.deleted == [(USERBOT_ID, [3001])] and chk.flow._busy == set()
+
+
+async def test_the_newest_file_failing_does_not_stop_the_older_ones(chk, ub):
+    ub.swap_errors[SAME] = UserbotError("no")
+    await swapped_several(chk, ub, [SAME, TWIN])
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN]
+    assert shown(chk)[1] == swap_some_text(NAME, [(TWIN, TWIN_LINK)], [(SAME, DB_LINK, "no")])
+
+
+async def test_the_reason_of_several_files_is_said_once(chk, ub):
+    ub.swap_error = UserbotError("Telegram refused the userbot (ChatAdminRequiredError).")
+    await swapped_several(chk, ub, [SAME, TWIN, OLDEST])
+    text = shown(chk)[1]
+    assert text == swap_some_text(NAME, [], [(number, link, str(ub.swap_error)) for number, link in ALL_THREE])
+    assert text.count("ChatAdminRequiredError") == 1 and text.startswith("❌ <b>The files were not replaced</b>")
+    assert shown(chk)[2] == [*TRY_AGAIN, *OTHER_WAY] and chk.client.deleted == [(USERBOT_ID, [3001])]
+
+
+async def test_a_file_that_takes_too_long_is_told_and_the_next_one_is_tried(chk, ub):
+    chk.flow.swap_wait = 0.1
+    ub.gate = asyncio.Event()
+    ub.files[NAME] = [SAME, TWIN]
+    await answered(chk, found_reply)
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await wait_for(lambda: len(ub.swaps) == 2)  # (the first gave up, so the second one was started)
+    ub.gate.set()
+    await chk.flow.idle()
+    assert shown(chk)[1] == swap_some_text(NAME, [(TWIN, TWIN_LINK)], [(SAME, DB_LINK, "The userbot did not finish within 0 seconds.")])
+    assert chk.client.deleted == [(USERBOT_ID, [3001])] and chk.flow._busy == set()
+
+
+async def test_an_unexpected_error_with_one_file_is_said_and_the_others_are_swapped(chk, ub, caplog):
+    ub.swap_errors[TWIN] = RuntimeError("boom <x>")
+    await swapped_several(chk, ub, [SAME, TWIN, OLDEST])
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN, OLDEST]
+    assert shown(chk)[1] == swap_some_text(NAME, [(SAME, DB_LINK), (OLDEST, OLDEST_LINK)], [(TWIN, TWIN_LINK, "RuntimeError: boom <x>")])
+    assert "&lt;x&gt;" in shown(chk)[1] and "swapping the file of message 250 went wrong" in caplog.text
+    assert chk.client.deleted == [(USERBOT_ID, [3001])] and chk.flow._busy == set()
+
+
+async def test_the_files_whose_buttons_telegram_took_off_are_named(chk, ub):
+    ub.lost = {TWIN}
+    await swapped_several(chk, ub, [SAME, TWIN, OLDEST])
+    assert shown(chk)[1] == swapped_many_text(NAME, ALL_THREE, [(TWIN, TWIN_LINK)])
+    assert shown(chk)[1].splitlines()[-1].startswith(f'⚠️ Telegram took the buttons off <a href="{TWIN_LINK}">message {TWIN}</a> with the edit')
+    ub.buttons_lost = True  # (all of them)
+    ub.swaps.clear()
+    await chk.flow._run_swap((OWNER, 2001), OWNER, 555, SAME, SHOW, 57)
+    assert shown(chk)[1] == swapped_many_text(NAME, ALL_THREE, ALL_THREE)
+
+
+async def test_try_again_goes_through_all_the_files_once_more(chk, ub):
+    ub.swap_errors[TWIN] = UserbotError("no")
+    await swapped_several(chk, ub, [SAME, TWIN])
+    ub.swap_errors.clear()
+    await click(chk, OWNER, TRY_AGAIN[0][1], msg_id=2001)
+    await chk.flow.idle()
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN, SAME, TWIN]  # (the one that was done is swapped again: it changes nothing)
+    assert ub.swaps[0]["token"] != ub.swaps[2]["token"]  # (each try has its own file in the chat of the account)
+    assert shown(chk)[1] == swapped_many_text(NAME, BOTH) and shown(chk)[2] == []
+    assert chk.client.deleted == [(USERBOT_ID, [3001]), (USERBOT_ID, [3002])]
+
+
+async def test_a_second_tap_while_several_files_are_swapped_does_nothing(chk, ub):
+    ub.gate = asyncio.Event()
+    ub.files[NAME] = [SAME, TWIN]
+    await answered(chk, found_reply)
+    await click(chk, OWNER, SWAP, msg_id=2001)
+    await asyncio.wait_for(ub.entered.wait(), 3)
+    again = await click(chk, OWNER, SWAP, msg_id=2001)
+    assert again.answers == [("I'm already on it…", False)] and again.edits == []
+    assert len(ub.swaps) == 1 and len(chk.client.files) == 1  # (the second tap started nothing)
+    ub.gate.set()
+    await chk.flow.idle()
+    assert [swap["message"] for swap in ub.swaps] == [SAME, TWIN] and len(chk.client.files) == 1 and chk.flow._busy == set()
 
 
 # ---------------------------------------------------------------------------

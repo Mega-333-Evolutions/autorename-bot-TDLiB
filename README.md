@@ -300,15 +300,22 @@ of **any age** is found (one uploaded long before this bot was added is found as
 the file that matched and where, or the queries that were made, how many hits each had and the names of the first hits), so a file that was not recognised
 can be told from one that was not found.
 
+**More than one file of that name.** When the Database Channel has the file more than once (uploaded twice, or once as *.mkv* and once as *.mp4*), the userbot
+finds **all of them** and the question says so (*The same file is in the Database Channel 3 times: message 40, message 25 and message 9*, and *Do you want to
+replace all 3 of them…*). **Yes replaces every one of them**, newest first, with the same file and the default caption. They are looked for **again when Yes is
+pressed**, so a file that was uploaded after the question is replaced too. A file that cannot be replaced does not stop the others: the message lists what was
+replaced and what was not, with the reason, and **🔁 Try again** goes through all of them once more (a file that is done stays as it is).
+
 | Posted in the channel? (first check) | Same file name in the Database Channel? (second check) | **Yes** does |
 |---|---|---|
-| yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post is not touched, and the channel post bot hears of it only if you then choose to notify the subscribers (see *Telling the subscribers*) |
+| yes | yes | **The swap.** The renamed episode is sent to the userbot account's chat with this bot (Telegram points to the file it has: nothing is uploaded again), the userbot replaces the file of that Database Channel message (of **each** of them when the file is there more than once) **in place** with it and sets the **default caption**. The message keeps its id, so the link on the post stays valid; the post is not touched, and the channel post bot hears of it only if you then choose to notify the subscribers (see *Telling the subscribers*) |
 | yes | no (no such file, no userbot, or the userbot could not look: the message says why) | **Replace the link**, as above: upload as a new post, the channel post bot swaps the link of the button |
 | no (or not asked: no Channel, no episode number; or the first check could not be made) | yes | **The swap**, the same one. The question reads *♻️ This file is already in the Database Channel* (no post is spoken of: none is known), and the channel post bot is told nothing; **No** works as above |
 | no (as above) | no (no such file, no userbot, or the userbot could not look: the message says why) | the usual *Upload this episode…* question |
 
-The message of the swap says which file is replaced (with a link to it), shows the steps (*sending the file to the userbot's chat*, *the userbot is replacing the file*)
-and ends with *Replaced in the Database Channel*; if it fails it says why and offers **🔁 Try again** and **📎 Replace the link instead**.
+The message of the swap says which file is replaced (with a link to it; with several: how many, and which), shows the steps (*sending the file to the userbot's chat*,
+*the userbot is replacing the file*, or *the files (2 of 3)*) and ends with *Replaced in the Database Channel*; if it fails it says why and offers **🔁 Try again**
+and **📎 Replace the link instead** (when some of several files were replaced it says *Not all the files were replaced* and names each one that was not).
 
 **Set-up of the userbot**
 
@@ -319,8 +326,8 @@ and ends with *Replaced in the Database Channel*; if it fails it says why and of
 3. The account has to be an **admin of the Database Channel with the "Edit messages of others" right** (the creator has it) and has to have **started
    this bot once** (`/start`): the bot cannot write to an account that never did, and the swap goes through that chat.
 
-Notes: the second check relies on Telegram's search by file name in the channel: it searches for the name with each extension in turn (`.mkv`, `.mp4`; then
-the bare name) and takes the **newest** file of the first search that finds one with that exact name (or its `.mkv` / `.mp4` twin). A user account cannot set
+Notes: the second check relies on Telegram's search by file name in the channel: it searches for the name with each extension (`.mkv`, `.mp4`; then
+the bare name) and collects **every** file with that exact name (or its `.mkv` / `.mp4` twin) that these searches find, newest first. A user account cannot set
 inline buttons, so after a swap Telegram may take the file store's **🔁 Share URL** button off that message; the link still works and the result message says so
 when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way and nothing is searched in the Database Channel.
 
@@ -355,7 +362,7 @@ When an episode was **replaced** - its link on the post (*Link replaced*) or, wi
   posted, and the channel post bot only deletes the channel's earlier notice (it answers *Notice cleared*, or *Notice failed* when the old one cannot be
   deleted; **🔁 Try again** repeats it).
 * The question is **not asked** when no post is known to have the episode (a swap of a file that no post has), when the file name has no title or no
-  episode number, or when the replacement failed; guest admins never get it. The channel post bot has to be a version that knows
+  episode number, or when the replacement failed (with several files: when any of them was not replaced); guest admins never get it. The channel post bot has to be a version that knows
   `Announce the replaced episode` (its README); an older one never answers and the message says it is down or not responding after 60 seconds.
 
 #### Track report
@@ -739,7 +746,7 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | The format has no **Channel** button | The option is for manual formats and appears only when both `DB_CHANNEL` and `COMMUNICATION_CHAT` are set |
 | *Checking whether this episode is already uploaded…* never turns into a question, or says *the channel post bot did not answer* | The channel post bot has to be the version with the check, running and in the communication chat; `CHECK_UPLOADED=off` skips the check. After the wait (20 s, 150 s) the usual upload question comes by itself |
 | The check says *not uploaded* but the episode is in the channel | The channel post bot decides it from the banner posts (`🎬Title : … Season N`) and the episode number in the post's text or button. Check that the title in the renamed file matches the banner's title and that the season is the one in the banner; see the channel post bot's README |
-| *The userbot could not look for this file…* or *The file was not replaced* | The message names the reason. Usual ones: `USERBOT_SESSION` is not a complete session string (make a new one); the account is not in the Database Channel or lacks **Edit messages of others**; the account never started this bot (`/start`); the same session is used by another program (`AUTH_KEY_DUPLICATED`: make a separate string for this bot) |
+| *The userbot could not look for this file…*, *The file was not replaced* or *Not all the files were replaced* | The message names the reason (for several files, next to the messages it is the reason of). Usual ones: `USERBOT_SESSION` is not a complete session string (make a new one); the account is not in the Database Channel or lacks **Edit messages of others**; the account never started this bot (`/start`); the same session is used by another program (`AUTH_KEY_DUPLICATED`: make a separate string for this bot) |
 | A file failed with *can't make an MKV of it* | An `.mp4` has to be remuxed to an `.mkv` and that did not work: the reason is in the brackets (the file could not be read, ffmpeg failed, or a track would have been lost). The file is damaged or has a track Matroska cannot hold; send it again, or convert it yourself first. It is never sent as an MP4 under an `.mkv` name |
 | The track report says *English Subtitles: No* for a file that has English subtitles | A track named *Signs & Songs* (only the on-screen text and the songs) does not count; the file needs a full English track. A track counts as English by its language tag, or by the word *English* in its title when it has no tag |
 | A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename** or a manual format. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |

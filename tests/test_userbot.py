@@ -363,7 +363,7 @@ async def test_the_file_with_that_name_is_found(bot, account):
     account.in_channel(10, "[S01E04] Tokyo Revengers [1080p].mkv", 1)
     account.in_channel(11, NAME, 2)
     account.in_channel(12, "[S01E06] Tokyo Revengers [1080p].mkv", 3)
-    assert await bot.find_same_name(DB, NAME) == 11
+    assert await bot.find_same_name(DB, NAME) == [11]
 
 
 STEM = "[S01E05] Tokyo Revengers [1080p]"
@@ -386,41 +386,41 @@ async def test_the_search_is_for_the_name_with_each_extension_and_then_without_o
     assert asked(account) == [NAME, NAME_MP4, STEM]
 
 
-async def test_the_search_stops_at_the_first_query_that_finds_the_file(bot, account):
+async def test_every_query_is_made_even_when_the_first_finds_the_file(bot, account):
     account.in_channel(11, NAME, 2)
-    assert await bot.find_same_name(DB, NAME) == 11
-    assert asked(account) == [NAME]
+    assert await bot.find_same_name(DB, NAME) == [11]
+    assert asked(account) == [NAME, NAME_MP4, STEM]  # (another file of the name may be found by another one)
 
 
 async def test_the_same_name_with_the_other_video_extension_is_the_file(bot, account):
     account.in_channel(10, NAME_MP4, 1)  # an old upload: it was an .mp4
-    assert await bot.find_same_name(DB, NAME) == 10
-    assert asked(account) == [NAME, NAME_MP4]  # (found by the second search)
+    assert await bot.find_same_name(DB, NAME) == [10]
+    assert asked(account) == [NAME, NAME_MP4, STEM]  # (found by the second search)
 
 
 async def test_an_mp4_is_found_by_the_name_of_its_mkv_and_the_other_way_round(bot, account):
     account.in_channel(10, NAME, 1)
-    assert await bot.find_same_name(DB, NAME_MP4) == 10
+    assert await bot.find_same_name(DB, NAME_MP4) == [10]
     account.in_channel(11, "[S01E06] Tokyo Revengers [1080p].mp4", 2)
-    assert await bot.find_same_name(DB, "[S01E06] Tokyo Revengers [1080p].mkv") == 11
+    assert await bot.find_same_name(DB, "[S01E06] Tokyo Revengers [1080p].mkv") == [11]
 
 
 async def test_the_capitals_of_the_extension_do_not_matter(bot, account):
     account.in_channel(10, STEM + ".MP4", 1)
-    assert await bot.find_same_name(DB, NAME) == 10
+    assert await bot.find_same_name(DB, NAME) == [10]
 
 
-async def test_the_name_as_it_is_comes_before_the_other_extension(bot, account):
+async def test_the_mkv_and_the_mp4_of_a_name_are_both_found_newest_first(bot, account):
     account.in_channel(10, NAME, 1)
-    account.in_channel(11, NAME_MP4, 2)  # newer, but it has the other extension
-    assert await bot.find_same_name(DB, NAME) == 10
-    assert await bot.find_same_name(DB, NAME_MP4) == 11
+    account.in_channel(11, NAME_MP4, 2)  # newer, and it has the other extension (the search of the name as it is does not find it)
+    assert await bot.find_same_name(DB, NAME) == [11, 10]
+    assert await bot.find_same_name(DB, NAME_MP4) == [11, 10]
 
 
-async def test_the_newest_of_the_files_of_a_query_is_taken_whatever_their_extension(bot, account):
+async def test_all_the_files_of_a_query_are_found_newest_first(bot, account):
     account.in_channel(10, NAME_MP4, 1)
     account.in_channel(11, NAME_MP4, 2)
-    assert await bot.find_same_name(DB, NAME) == 11
+    assert await bot.find_same_name(DB, NAME) == [11, 10]
 
 
 async def test_the_bare_name_is_looked_for_last(bot, account):
@@ -435,7 +435,7 @@ async def test_the_bare_name_is_looked_for_last(bot, account):
             account.searches.append((peer.channel_id, search, limit))
 
     original, account.iter_messages = search, only_the_bare_name
-    assert await bot.find_same_name(DB, NAME) == 10
+    assert await bot.find_same_name(DB, NAME) == [10]
     assert asked(account) == [NAME, NAME_MP4, STEM]
 
 
@@ -459,19 +459,19 @@ async def test_only_a_file_with_that_name_counts(bot, account):
     account.in_channel(11, "[S01E05] Tokyo Revengers [1080p] [Dual].mkv", 2)  # the search finds it, the name differs
     account.in_channel(13, "chat", 4, caption=NAME)  # the name is in the caption of a file with another name
     account.in_channel(14, "[S01E05] Tokyo Revengers [1080p].mp3", 5)  # (an audio file of the name is not its twin)
-    assert await bot.find_same_name(DB, NAME) is None
+    assert await bot.find_same_name(DB, NAME) == []
 
 
 async def test_a_file_that_differs_by_a_letter_or_a_digit_is_not_the_file(bot, account):
     account.in_channel(10, "[S01E05] Tokyo Revengers [1080p] 2.mkv", 1)  # a digit more
     account.in_channel(11, "[S01E050] Tokyo Revengers [1080p].mkv", 2)  # (the search takes a word for the start of another one)
     account.in_channel(12, "[S01E05] Tokyo Revengers2 [1080p].mkv", 3)
-    assert await bot.find_same_name(DB, NAME) is None
+    assert await bot.find_same_name(DB, NAME) == []
 
 
 async def test_the_capitals_and_blanks_of_a_file_name_do_not_matter(bot, account):
     account.in_channel(10, "[s01e05]  TOKYO revengers [1080p] .mkv", 1)
-    assert await bot.find_same_name(DB, NAME) == 10
+    assert await bot.find_same_name(DB, NAME) == [10]
 
 
 async def test_a_file_whose_name_has_a_character_the_apps_do_not_show_is_found(bot, account):
@@ -479,17 +479,17 @@ async def test_a_file_whose_name_has_a_character_the_apps_do_not_show_is_found(b
     reads is not always the name the file has, and a file of that name from long ago is the one that has to be found."""
     account.in_channel(9, "Dragon Ball Super: Beerus - E02.mkv", 1, buttons=True)  # an old upload
     account.in_channel(10, "Dragon Ball Super: Beerus - E03.mkv", 2)
-    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == 9
-    assert await bot.find_same_name(DB, "Dragon Ball Super: Beerus - E02.mkv") == 9
-    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E04.mkv") is None
+    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == [9]
+    assert await bot.find_same_name(DB, "Dragon Ball Super: Beerus - E02.mkv") == [9]
+    assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E04.mkv") == []
 
 
 async def test_the_file_that_was_found_is_logged(bot, account, caplog):
     account.in_channel(10, NAME, 1)
     account.in_channel(11, "Dragon Ball Super: Beerus - E02.mkv", 2)
     with caplog.at_level(logging.INFO, logger="bot.userbot"):
-        assert await bot.find_same_name(DB, NAME) == 10
-        assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == 11
+        assert await bot.find_same_name(DB, NAME) == [10]
+        assert await bot.find_same_name(DB, "Dragon Ball Super Beerus - E02.mkv") == [11]
     lines = [r.getMessage() for r in caplog.records if r.name == "bot.userbot" and " is message " in r.getMessage()]
     assert len(lines) == 2
     assert "message 10 of channel" in lines[0] and "where the file is called" not in lines[0]
@@ -500,7 +500,7 @@ async def test_what_the_search_found_is_logged_when_none_of_it_is_the_file(bot, 
     for number in range(1, 6):
         account.in_channel(10 + number, f"[S01E05] Tokyo Revengers [1080p] {number}.mkv", number)  # (found by the search, another name)
     with caplog.at_level(logging.INFO, logger="bot.userbot"):
-        assert await bot.find_same_name(DB, NAME) is None
+        assert await bot.find_same_name(DB, NAME) == []
     text = caplog.text
     assert "no file like" in text and "hits [5, 0, 5]" in text  # (the other extension has no hit)
     assert "[1080p] 5.mkv" in text and "[1080p] 4.mkv" in text and "[1080p] 3.mkv" in text  # the first three, newest first
@@ -510,31 +510,83 @@ async def test_what_the_search_found_is_logged_when_none_of_it_is_the_file(bot, 
 async def test_a_hit_that_several_queries_find_is_named_once_in_the_log(bot, account, caplog):
     account.in_channel(10, "[S01E05] Tokyo Revengers [1080p] 2.mkv", 1)  # (the name and the bare name both find it)
     with caplog.at_level(logging.INFO, logger="bot.userbot"):
-        assert await bot.find_same_name(DB, NAME) is None
+        assert await bot.find_same_name(DB, NAME) == []
     assert "hits [1, 0, 1]" in caplog.text and caplog.text.count("[1080p] 2.mkv") == 1
 
 
 async def test_a_search_without_any_hit_is_logged_as_that(bot, account, caplog):
     with caplog.at_level(logging.INFO, logger="bot.userbot"):
-        assert await bot.find_same_name(DB, NAME) is None
+        assert await bot.find_same_name(DB, NAME) == []
     assert "no file like" in caplog.text and "hits [0, 0, 0]" in caplog.text and "file names of the first hits []" in caplog.text
 
 
-async def test_the_newest_of_several_files_with_that_name_is_taken(bot, account):
+async def test_every_one_of_several_files_with_that_name_is_found_newest_first(bot, account):
     account.in_channel(10, NAME, 1)
     account.in_channel(11, NAME, 2)
     account.in_channel(12, "[S01E06] Tokyo Revengers [1080p].mkv", 3)
-    assert await bot.find_same_name(DB, NAME) == 11
+    account.in_channel(13, NAME, 4)
+    assert await bot.find_same_name(DB, NAME) == [13, 11, 10]
+
+
+async def test_a_file_that_several_queries_find_is_given_once(bot, account):
+    account.in_channel(10, NAME, 1)
+    account.in_channel(11, NAME_MP4, 2)
+    account.in_channel(12, NAME, 3)
+    found = await bot.find_same_name(DB, NAME)  # (the name as it is finds 12 and 10, the mp4 finds 11, the bare name finds all of them)
+    assert found == [12, 11, 10] and len(set(found)) == len(found)
+
+
+async def test_the_files_that_only_the_bare_name_finds_are_found_too(bot, account):
+    account.in_channel(10, NAME, 1)
+    account.in_channel(11, NAME_MP4, 2)
+    search = account.iter_messages
+
+    async def only_the_bare_name(peer, search=None, limit=None):  # (as if Telegram did not take the extension for a word of the name)
+        if search == STEM:
+            async for message in original(peer, search=search, limit=limit):
+                yield message
+        else:
+            account.searches.append((peer.channel_id, search, limit))
+
+    original, account.iter_messages = search, only_the_bare_name
+    assert await bot.find_same_name(DB, NAME) == [11, 10]
+
+
+async def test_every_file_that_was_found_is_logged_once(bot, account, caplog):
+    account.in_channel(10, NAME, 1)
+    account.in_channel(11, NAME, 2)
+    account.in_channel(12, NAME_MP4, 3)
+    with caplog.at_level(logging.INFO, logger="bot.userbot"):
+        assert await bot.find_same_name(DB, NAME) == [12, 11, 10]
+    lines = [r.getMessage() for r in caplog.records if r.name == "bot.userbot" and " is message " in r.getMessage()]
+    assert len(lines) == 3  # (a file that two searches find is one line)
+    assert all(f"message {number} of channel" in " ".join(lines) for number in (10, 11, 12))
+    assert "no file like" not in caplog.text
+
+
+async def test_a_search_that_fails_after_files_were_found_gives_none_of_them(bot, account):
+    account.in_channel(10, NAME, 1)
+    first = account.iter_messages
+
+    async def second_fails(peer, search=None, limit=None):
+        if search == NAME_MP4:
+            raise errors.FloodWaitError(request=None, capture=7)
+        async for message in first(peer, search=search, limit=limit):
+            yield message
+
+    account.iter_messages = second_fails
+    with pytest.raises(UserbotError, match="wait 7 seconds"):  # (a part of the files would be a swap of a part of them)
+        await bot.find_same_name(DB, NAME)
 
 
 async def test_nothing_is_found_when_the_channel_has_no_such_file(bot, account):
     account.in_channel(10, "[S01E06] Tokyo Revengers [1080p].mkv", 1)
-    assert await bot.find_same_name(DB, NAME) is None
+    assert await bot.find_same_name(DB, NAME) == []
 
 
 @pytest.mark.parametrize("name", ["", "   ", None])
 async def test_a_name_with_nothing_to_search_for_is_not_searched(bot, account, name):
-    assert await bot.find_same_name(DB, name) is None
+    assert await bot.find_same_name(DB, name) == []
     assert account.searches == [] and account.connects == 0  # (the userbot does not even log in)
 
 
@@ -545,8 +597,8 @@ async def test_a_channel_the_account_does_not_know_yet_is_found_among_its_chats(
         types.Channel(id=REAL, title="DB", photo=types.ChatPhotoEmpty(), date=datetime.datetime(2026, 1, 1), access_hash=5),
     ]
     account.in_channel(11, NAME, 2)
-    assert await bot.find_same_name(DB, NAME) == 11
-    assert await bot.find_same_name(DB, NAME) == 11
+    assert await bot.find_same_name(DB, NAME) == [11]
+    assert await bot.find_same_name(DB, NAME) == [11]
     assert account.dialog_walks == 1  # (once: after that it knows the channel)
     await bot.close()
     await bot.find_same_name(DB, NAME)

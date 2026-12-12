@@ -1,12 +1,13 @@
 """A userbot - a normal Telegram account, logged in with a Telethon string session (USERBOT_SESSION) - for what a bot may not do in the
 Database Channel:
 
-* look for a file by its name (a bot is not allowed to search a channel): Telegram does the searching on its servers, nothing is indexed, so the
-  whole channel is covered however many messages it has - an old file as much as one of yesterday; a ``.mkv`` and a ``.mp4`` of one name count
-  as the same file, and a name is its letters and digits (capitals, blanks and punctuation do not count: the apps of Telegram do not show every
-  character of a file name, so the name a person reads on a file is not always the name it has);
-* swap the file of a message for another one.  A bot cannot edit a message that belongs to another bot (the file store bot puts its
-  "Share URL" button on every file of the channel), a member with the "Edit messages of others" right can.
+* look for the files of a name (a bot is not allowed to search a channel), all of them when the channel has several: Telegram does the searching
+  on its servers, nothing is indexed, so the whole channel is covered however many messages it has - an old file as much as one of yesterday; a
+  ``.mkv`` and a ``.mp4`` of one name count as the same file, and a name is its letters and digits (capitals, blanks and punctuation do not
+  count: the apps of Telegram do not show every character of a file name, so the name a person reads on a file is not always the name it has);
+* swap the file of a message for another one (the flow does it for every message that has the file).  A bot cannot edit a message that belongs
+  to another bot (the file store bot puts its "Share URL" button on every file of the channel), a member with the "Edit messages of others"
+  right can.
 
 The new file reaches the userbot by way of the userbot's own chat with this bot: the bot sends the renamed episode there (Telegram points
 to the file it already has, nothing is uploaded again) with a one-time token as its caption, the userbot finds that message, edits the
@@ -215,16 +216,18 @@ class Userbot:
         return peer
 
     # ------------------------------------------------------------------ is this file in the channel?
-    async def find_same_name(self, channel: int, name: str) -> Optional[int]:
-        """The message of ``channel`` (its id) that has a file called ``name`` (``same_name``: the same letters and digits) or, for a .mkv / .mp4,
-        the same name with the other extension; ``None`` when there is none.  Telegram searches its own servers (the channel is not read through
-        or indexed, and a message of any age is found): for each of ``search_queries`` in turn, and the first query that has a match gives the
-        newest of its matches.  What was found is logged, so that a file that was not recognised can be told from one that was not found."""
+    async def find_same_name(self, channel: int, name: str) -> List[int]:
+        """Every message of ``channel`` (its id, newest first) that has a file called ``name`` (``same_name``: the same letters and digits) or, for
+        a .mkv / .mp4, the same name with the other extension; ``[]`` when there is none.  Telegram searches its own servers (the channel is not
+        read through or indexed, and a message of any age is found): every one of ``search_queries`` is made and what they find is put together
+        (a message that several of them find counts once).  What was found is logged, so that a file that was not recognised can be told from one
+        that was not found."""
         queries = search_queries(name)
         if not queries:
-            return None
+            return []
+        found: set = set()  # the messages that have the file
         hits: List[int] = []  # the number of hits of each query that was made
-        seen: List[str] = []  # the names of the first few hits, for the log when none of them is the file
+        seen: List[str] = []  # the names of the first few hits that are not the file, for the log when none of them is
         async with self._lock:
             await self._ready()
             peer = await self._peer(channel)
@@ -232,22 +235,24 @@ class Userbot:
                 for query in queries:
                     hits.append(0)
                     async for message in self.client.iter_messages(peer, search=query, limit=SEARCH_LIMIT):  # newest first
-                        found = file_name_of(message)
-                        if same_file(found, name):
+                        hits[-1] += 1
+                        file = file_name_of(message)
+                        if not same_file(file, name):
+                            if len(seen) < 3 and file not in seen:  # (a message that several queries find is named once)
+                                seen.append(file)
+                        elif int(message.id) not in found:
+                            found.add(int(message.id))
                             log.info(
                                 "userbot: %r is message %s of channel %s%s (search %r)", name, message.id, channel,
-                                "" if found == name else f", where the file is called {found!r}", query,
+                                "" if file == name else f", where the file is called {file!r}", query,
                             )
-                            return int(message.id)
-                        hits[-1] += 1
-                        if len(seen) < 3 and found not in seen:  # (a message that several queries find is named once)
-                            seen.append(found)
             except errors.FloodWaitError as exc:
                 raise UserbotError(f"Telegram asks the userbot to wait {getattr(exc, 'seconds', '?')} seconds.") from exc
             except errors.RPCError as exc:
                 raise UserbotError(f"Telegram refused the search in the Database Channel ({type(exc).__name__}).") from exc
-        log.info("userbot: no file like %r in channel %s: searched %r, hits %s, file names of the first hits %r", name, channel, queries, hits, seen)
-        return None
+        if not found:
+            log.info("userbot: no file like %r in channel %s: searched %r, hits %s, file names of the first hits %r", name, channel, queries, hits, seen)
+        return sorted(found, reverse=True)
 
     # ------------------------------------------------------------------ the swap
     async def swap(self, channel: int, message_id: int, *, name: str, token: str, bot: str, caption: str) -> bool:
