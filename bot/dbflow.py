@@ -533,7 +533,7 @@ def notify_question_text(name: str, ask: Ask) -> str:
             "🔔 <b>Notify the channel's subscribers?</b>",
             _name(name),
             f"🎞 Season {ask.season}, episode {esc(ask.episode)} was replaced.",
-            "The channel post bot replies to its post in the channel with a short notice, so the subscribers know it is the new version and can download it again.",
+            "The channel post bot replies to its post in the channel with a short notice, so the subscribers know it is the new version.",
             "ℹ️ The notice is deleted again when something new is posted in that channel or another episode of it is replaced.",
         ]
     )

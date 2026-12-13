@@ -55,6 +55,7 @@ class Result:
     checks: str = ""  # what was looked at once the file was in its chat ("size · name · tracks · thumbnail")
     retries: int = 0  # how often it was tried again because Telegram was busy
     thumb_resent: bool = False  # it went out without its thumbnail and was sent again
+    tracks: Optional[Tuple[bool, bool, bool]] = None  # (English audio, Japanese audio, English subtitles) of the file that went out; None: not looked at
 
 
 def guess_mime(name: str, fallback: Optional[str]) -> str:
@@ -543,6 +544,8 @@ class Renamer:
                 tracks = media.count_tracks(info)
 
         final_size = current.stat().st_size
+        if info is not None and info.streams:  # what the file that goes out holds: the track report of a manual rename needs no second download
+            self._result_of(job).tracks = media.track_flags(info)
 
         # ---- how it will be sent -------------------------------------------------------
         if send_type == "video" and (info is None or not info.of("video")):

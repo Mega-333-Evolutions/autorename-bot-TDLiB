@@ -1287,3 +1287,97 @@ def test_container_change_is_for_an_mp4_that_gets_an_mkv_name():
     assert not container_change(".mkv", "a.mkv") and not container_change(".avi", "a.mkv") and not container_change(".mp4", "a.avi")
     assert not container_change("", "a.mkv")
 
+
+
+# ---------------------------------------------------------------------------
+# what the file that went out holds: the track report needs no second download
+# ---------------------------------------------------------------------------
+
+
+@needs_ffmpeg
+async def test_a_renamed_file_tells_which_tracks_it_has(env):
+    client, renamer, job = real(env)  # sample.mkv: audio jpn, eng, hin; subtitles jpn, eng
+    assert job.result is None
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks == (True, True, True)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("keep_audio, keep_subtitle, expected", [
+    (["japanese"], ["1"], (False, True, False)),  # the Japanese audio and the Japanese subtitles: no English at all
+    (["english"], ["2"], (True, False, True)),
+    (["english", "japanese"], ["2"], (True, True, True)),
+    (["english"], ["1"], (True, False, False)),  # English audio, Japanese subtitles
+    (["japanese"], ["2"], (False, True, True)),  # Japanese audio, English subtitles
+])
+async def test_the_tracks_told_are_those_of_the_file_that_went_out_not_those_of_the_original(env, keep_audio, keep_subtitle, expected):
+    await env.db.update_settings(42, metadata_on=True, keep_audio=keep_audio, keep_subtitle=keep_subtitle, meta={"title": "Tokyo Revengers"})
+    client, renamer, job = real(env)
+    await renamer.process(job)
+    assert job.state == "done"
+    assert media.track_flags(await probe(client.uploads[0])) == expected  # what the file that was sent holds, found by looking at it
+    assert job.result.tracks == expected
+
+
+@needs_ffmpeg
+async def test_when_the_original_goes_out_as_it_is_its_tracks_are_told(env, monkeypatch):
+    await env.db.update_settings(42, metadata_on=True, keep_audio=["japanese"], keep_subtitle=["1"], meta={"title": "Tokyo Revengers"})
+    monkeypatch.setattr(media, "check_remux", lambda *args: (["only 1 of 3 audio tracks came through"], []))  # the new file is not used
+    client, renamer, job = real(env)
+    await renamer.process(job)
+    assert client.uploads[0].read_bytes() == (env.media_dir / "sample.mkv").read_bytes()
+    assert job.result.tracks == (True, True, True)  # (not those of the file ffmpeg made: only the Japanese ones)
+
+
+@needs_ffmpeg
+async def test_an_mp4_made_an_mkv_tells_the_tracks_of_the_mkv(env):
+    client, renamer, job = an_mp4(env)
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks == (True, True, True)  # audio jpn, eng and one English subtitle track
+
+
+@needs_ffmpeg
+async def test_a_file_whose_tracks_cannot_be_read_tells_none(env, monkeypatch):
+    async def unreadable(*args, **kwargs):
+        raise MediaError("Invalid data found when processing input")
+
+    monkeypatch.setattr(media, "probe", unreadable)
+    client, renamer, job = real(env)
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks is None  # (the report then reads the file from its chat)
+
+
+@needs_ffmpeg
+async def test_a_probe_without_any_stream_tells_none_not_three_noes(env, monkeypatch):
+    async def empty(*args, **kwargs):
+        return media.MediaInfo(streams=[])
+
+    monkeypatch.setattr(media, "probe", empty)
+    client, renamer, job = real(env)
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks is None
+
+
+@needs_ffmpeg
+async def test_a_file_that_is_no_video_tells_none(env):
+    client, renamer, job = make(env, name="Notes.pdf", mime="application/pdf", video=False)
+    (env.tmp / "notes.pdf").write_bytes(b"%PDF-1.4 not a movie" * 20)
+    client.source = env.tmp / "notes.pdf"
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks is None
+
+
+@needs_ffmpeg
+async def test_a_new_try_starts_with_nothing_looked_at(env, monkeypatch):
+    client, renamer, job = make(env)
+    client.send_errors = [errors.FloodWaitError(900)]
+    await renamer.process(job)
+    assert job.state == "queued" and job.result.tracks == (True, True, True)  # it was looked at before the upload failed
+
+    async def unreadable(*args, **kwargs):
+        raise MediaError("Invalid data found when processing input")
+
+    monkeypatch.setattr(media, "probe", unreadable)
+    job.state = "running"  # (the queue starts it again)
+    await renamer.process(job)
+    assert job.state == "done" and job.result.tracks is None  # nothing of the first try is kept

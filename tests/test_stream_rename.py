@@ -221,6 +221,11 @@ async def test_a_big_plain_rename_is_streamed_with_the_details_telegram_already_
     assert not (Path(env.cfg.temp_dir) / "job1").exists()
 
 
+async def test_a_streamed_file_is_never_looked_at_so_it_tells_no_tracks(env):
+    _client, job = await rename(env)
+    assert job.state == "done" and job.result.tracks is None  # nothing was saved: the track report reads the file from its chat
+
+
 async def test_the_formats_thumbnail_wins_and_the_original_preview_is_then_not_even_fetched(env):
     client, _job = await rename(env, fmt=await auto(env, thumb=b"\xff\xd8mine"))
     assert client.sent[0][2]["thumb"] == b"\xff\xd8mine" and client.preview_downloads == 0 and len(client.relays) == 1
@@ -644,3 +649,10 @@ async def test_the_embedded_preview_is_only_fetched_when_it_is_worth_having():
     assert await embedded_thumb(client, FakeMessage(thumbs=None)) is None and await embedded_thumb(client, object()) is None
     assert await embedded_thumb(Client(error=OSError("gone")), FakeMessage(thumbs="both")) is None
     assert await embedded_thumb(Client(data=b""), FakeMessage(thumbs="both")) is None
+
+
+@needs_ffmpeg
+async def test_a_stream_that_fell_back_to_the_usual_way_has_looked_at_the_file(env):
+    client, job = stream_job(env, RuntimeError("DC unreachable"))
+    await Renamer(client, env.cfg, env.db).process(job)
+    assert job.state == "done" and job.result.tracks == (True, True, True)  # sample.mkv: audio jpn, eng, hin; subtitles jpn, eng

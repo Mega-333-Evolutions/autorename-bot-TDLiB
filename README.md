@@ -379,8 +379,10 @@ a subtitle track that is English** - a file with Spanish or French subtitles, or
 **Signs & Songs** track (also written *Signs and Songs*, *Signs/Songs*, *Songs & Signs*, *S&S* ...) does not count as English subtitles either, because it
 only translates the on-screen text and the songs: a file whose only English subtitles are that track answers **No**, and one that has a full English track
 as well answers **Yes**. The tracks are
-read from the file as Telegram holds it: its first 12 MB, or the whole file (up to 700 MB) when the track list is at the end, as in some mp4 files (the
-message then says *this one needs the whole file*). A file that cannot be read gets *I couldn't read the tracks of this file* instead of a wrong **No**.
+read from the file the bot has just renamed (it has the whole file anyway), so **nothing is downloaded again** and the report comes right after the episode.
+Only a rename that streams the file (`STREAM_RENAME=1`, which never saves it) has no file to read: its tracks are read from the file as Telegram holds it,
+the first 12 MB, or the whole file (up to 700 MB) when the track list is at the end, as in some mp4 files (the message then says *this one needs the
+whole file*). A file that cannot be read gets *I couldn't read the tracks of this file* instead of a wrong **No**.
 Only videos get the report, guest admins never do, and an auto rename does not either. `TRACK_REPORT=off` switches it off (on by default).
 
 #### Default metadata
@@ -750,7 +752,7 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | A file failed with *can't make an MKV of it* | An `.mp4` has to be remuxed to an `.mkv` and that did not work: the reason is in the brackets (the file could not be read, ffmpeg failed, or a track would have been lost). The file is damaged or has a track Matroska cannot hold; send it again, or convert it yourself first. It is never sent as an MP4 under an `.mkv` name |
 | The track report says *English Subtitles: No* for a file that has English subtitles | A track named *Signs & Songs* (only the on-screen text and the songs) does not count; the file needs a full English track. A track counts as English by its language tag, or by the word *English* in its title when it has no tag |
 | A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename** or a manual format. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |
-| No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. Reading starts after the episode is sent, so it can take a moment on a big mp4 |
+| No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. It comes right after the episode, made from the file the bot just renamed; only a streamed rename (`STREAM_RENAME=1`) has to read the file from its chat first, which can take a moment on a big mp4 |
 | *The upload to the Database Channel failed* | The bot must be an admin of the Database Channel and allowed to post there; the message shows Telegram's reason. **Try again** repeats it |
 | *The subscribers were not notified* | The message names the reason. *I could not find episode…* means the channel post bot found no post for the title, season and episode of the renamed file (see *Is it posted already?*). *Down or not responding*: it has to be the version that knows `Announce the replaced episode`. **🔁 Try again** asks again; the episode itself is replaced already |
 | *The channel post bot is down or not responding* | Is it running and in the communication chat? In @BotFather turn on **Bot-to-Bot Communication Mode** for both bots, and check `CHANNEL_POST_BOT_ID`. The episode is already in the Database Channel |

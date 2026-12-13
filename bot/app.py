@@ -357,9 +357,10 @@ class App:
             log.exception("could not offer the upload to the Database Channel")
 
     async def _report_tracks(self, job: Any, target: int, sent: Any) -> None:
-        """Say whether the episode that was just sent has English audio, Japanese audio and English subtitles.  The tracks are read from the file
-        as it is in its chat: from its first part, or from the whole file when that gives nothing (an index at the end of an mp4).  A file
-        whose tracks cannot be read is told so; it never gets a "No" for what is only unknown."""
+        """Say whether the episode that was just sent has English audio, Japanese audio and English subtitles.  The rename has looked at the file
+        it sent already (``Result.tracks``), so nothing is downloaded again.  A file it never saw (a streamed one is never saved) is read from
+        its chat: from its first part, or from the whole file when that gives nothing (an index at the end of an mp4).  A file whose tracks
+        cannot be read is told so; it never gets a "No" for what is only unknown."""
         sent_id = getattr(sent, "id", None)
         if not isinstance(sent_id, int):
             return
@@ -378,10 +379,11 @@ class App:
                 job.chat_id, "🎧 Reading the tracks (this one needs the whole file)…", parse_mode="html", link_preview=False, reply_to=reply_to
             ))
 
-        flags: Optional[Tuple[bool, bool, bool]] = None
+        flags: Optional[Tuple[bool, bool, bool]] = getattr(getattr(job, "result", None), "tracks", None)  # as the rename saw the file it sent
         try:
-            where = SimpleNamespace(chat_id=job.chat_id, id=job.msg_id)  # names the temporary folder
-            flags = await asyncio.wait_for(self._with_file_start(where, sent, "report", read, whole), REPORT_WAIT)
+            if flags is None:
+                where = SimpleNamespace(chat_id=job.chat_id, id=job.msg_id)  # names the temporary folder
+                flags = await asyncio.wait_for(self._with_file_start(where, sent, "report", read, whole), REPORT_WAIT)
         except Exception as exc:  # noqa: BLE001
             log.warning("could not read the tracks of %s: %s: %s", job.new_name, type(exc).__name__, exc)
         text = panels.track_report_text(job.new_name, flags)

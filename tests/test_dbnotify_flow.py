@@ -32,7 +32,7 @@ QUESTION = (
     "🔔 <b>Notify the channel's subscribers?</b>\n"
     f"<code>{NAME}</code>\n"
     "🎞 Season 1, episode 05 was replaced.\n"
-    "The channel post bot replies to its post in the channel with a short notice, so the subscribers know it is the new version and can download it again.\n"
+    "The channel post bot replies to its post in the channel with a short notice, so the subscribers know it is the new version.\n"
     "ℹ️ The notice is deleted again when something new is posted in that channel or another episode of it is replaced."
 )
 NOT_FOUND = "I could not find episode 05 of season 1 in “Black Clover English”, so there is no post to reply to."

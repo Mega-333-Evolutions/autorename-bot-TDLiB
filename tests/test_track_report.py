@@ -14,11 +14,12 @@ from bot.app import App
 from bot.config import load_config
 from bot.db import Database
 from bot.media import MediaError, MediaInfo, Stream, track_flags
+from bot.pipeline import Result
 from bot.queue import Job
 
 from .appkit import ADMIN_CFG, GUEST, OWNER, env_for
 from .conftest import needs_ffmpeg, run
-from .tgfakes import FakeClient, document_message
+from .tgfakes import FakeClient, FakeMessage, document_message, make_file
 
 DB = -1002000000001  # the Database Channel
 COMM = -1003000000002  # the communication chat
@@ -213,23 +214,28 @@ def tracks(monkeypatch):
     return state
 
 
-def episode_job(name=NAME, user=OWNER, chat=OWNER):
+def episode_job(name=NAME, user=OWNER, chat=OWNER, result=None):
     fmt = {"id": 5, "name": "One Piece", "kind": "manual", "channel": SHOW}
     return Job(
         id=1, user_id=user, chat_id=chat, msg_id=JOB_MSG, file_name="original.mkv", size=1, new_name=name, fmt=fmt,
-        status_msg=SimpleNamespace(id=99),
+        status_msg=SimpleNamespace(id=99), result=result,
     )
+
+
+def looked(flags):
+    """The record of a rename that looked at the file it sent and found these tracks (English audio, Japanese audio, English subtitles) in it."""
+    return Result(state="done", tracks=flags)
 
 
 async def settle(rep):
     await asyncio.gather(*list(rep.app._tasks))
 
 
-async def deliver(rep, name=NAME, *, user=OWNER, chat=OWNER, target=None, data=b"\0" * 4096, wait=True):
+async def deliver(rep, name=NAME, *, user=OWNER, chat=OWNER, target=None, data=b"\0" * 4096, wait=True, result=None):
     """The episode is in its chat: what the pipeline does next."""
     rep.client.file_data[SENT] = data
     sent = document_message(name, len(data), mid=SENT)
-    await rep.app.renamer.on_delivered(episode_job(name, user=user, chat=chat), chat if target is None else target, sent)
+    await rep.app.renamer.on_delivered(episode_job(name, user=user, chat=chat, result=result), chat if target is None else target, sent)
     if wait:
         await settle(rep)
     return sent
@@ -451,6 +457,98 @@ async def test_a_message_without_an_id_is_left_alone(rep, tracks):
     await rep.app.renamer.on_delivered(episode_job(), OWNER, SimpleNamespace())
     await settle(rep)
     assert rep.client.sent == [] and tracks.calls == []
+
+
+# ---------------------------------------------------------------------------
+# the rename has looked at the file it sent: nothing is downloaded again
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("flags", list(itertools.product([True, False], repeat=3)))
+async def test_a_rename_that_looked_at_its_file_gets_the_report_without_a_download(rep, tracks, flags):
+    await deliver(rep, result=looked(flags))
+    report, offer = texts(rep)  # (no "reading the tracks" message in between)
+    assert report_lines(report) == expected_lines(*flags) and NAME in report and is_offer(offer)
+    assert rep.client.downloaded_to == [] and tracks.calls == []  # not the start of the file, not the whole file: nothing
+
+
+async def test_the_tracks_the_rename_saw_are_reported_not_what_the_copy_in_the_chat_would_show(rep, tracks):
+    tracks.info = info_of(audio("eng"))  # what reading the copy in the chat would find
+    await deliver(rep, result=looked((False, True, True)))
+    assert report_lines(texts(rep)[0]) == expected_lines(False, True, True)
+
+
+async def test_the_report_of_a_looked_at_file_answers_the_episode(rep, tracks):
+    await deliver(rep, result=looked((True, True, True)))
+    assert [(entity, kw["reply_to"]) for entity, _text, kw in rep.client.sent] == [(OWNER, SENT)] * 2
+    assert rep.client.sent[0][2]["parse_mode"] == "html" and rep.client.sent[0][2]["link_preview"] is False
+
+
+async def test_an_episode_sent_to_a_channel_is_reported_in_the_chat_of_the_user_without_a_download(rep, tracks):
+    await deliver(rep, target=SHOW, result=looked((True, False, True)))
+    assert [(entity, kw["reply_to"]) for entity, _text, kw in rep.client.sent] == [(OWNER, JOB_MSG)] * 2
+    assert report_lines(texts(rep)[0]) == expected_lines(True, False, True) and is_offer(texts(rep)[1])
+    assert rep.client.downloaded_to == [] and tracks.calls == []
+
+
+async def test_a_looked_at_file_is_reported_while_the_worker_is_not_held_up(rep, tracks):
+    await asyncio.wait_for(deliver(rep, wait=False, result=looked((True, True, True))), 2)
+    await settle(rep)
+    assert report_lines(texts(rep)[0]) and is_offer(texts(rep)[1])
+
+
+@pytest.mark.parametrize("result", [None, Result(state="done")])  # (a streamed file is never saved: nothing was looked at)
+async def test_a_rename_that_did_not_look_at_its_file_has_it_read_from_its_chat(rep, tracks, result):
+    await deliver(rep, result=result)
+    (message_id, dest, max_bytes), = rep.client.downloaded_to
+    assert message_id == SENT and max_bytes == app_module.TRACKS_PROBE_BYTES and tracks.calls == [dest]
+    assert report_lines(texts(rep)[0]) == expected_lines(True, True, True)
+
+
+async def test_a_guest_admin_gets_no_report_when_the_tracks_are_known_either(rep, tracks):
+    rep.app.guests.add(GUEST)
+    await deliver(rep, user=GUEST, result=looked((True, True, True)))
+    assert rep.client.sent == [] and tracks.calls == [] and rep.client.downloaded_to == []
+
+
+@pytest.mark.parametrize("name", ["Show S01E05.zip", "Show S01E05.mp3", "Show S01E05.srt"])
+async def test_what_is_no_video_gets_the_offer_only_when_the_tracks_are_known_either(rep, tracks, name):
+    await deliver(rep, name, result=looked((True, True, True)))
+    (offer,) = texts(rep)
+    assert is_offer(offer)
+
+
+async def test_with_the_report_off_only_the_offer_comes_when_the_tracks_are_known_either(make, tracks):
+    off = await make(TRACK_REPORT="off")
+    await deliver(off, result=looked((True, True, True)))
+    (offer,) = texts(off)
+    assert is_offer(offer)
+
+
+async def test_a_message_without_an_id_is_left_alone_when_the_tracks_are_known_either(rep, tracks):
+    await rep.app.renamer.on_delivered(episode_job(result=looked((True, True, True))), OWNER, SimpleNamespace())
+    await settle(rep)
+    assert rep.client.sent == [] and tracks.calls == []
+
+
+@needs_ffmpeg
+async def test_a_manual_rename_is_downloaded_once_and_its_tracks_are_reported_from_that_copy(rep, media_dir):
+    """The whole way, with a real file: downloaded for the rename, renamed, sent; the report needs no second download."""
+    sample = (media_dir / "sample.mkv").read_bytes()  # audio jpn, eng, hin; subtitles jpn, eng
+    original = "[SubsPlease] Tokyo Revengers - 05 (1080p) [ABCD1234].mkv"
+    rep.client.messages[JOB_MSG] = FakeMessage(file=make_file(original, len(sample)), mid=JOB_MSG, video=True)
+    rep.client.file_data[JOB_MSG] = sample
+    fmt = await rep.db.create_format(OWNER, "One Piece", template="One Piece - E{episode}")
+    job = episode_job("One Piece - E05.mkv")
+    job.file_name, job.size, job.fmt = original, len(sample), await rep.db.get_format(OWNER, fmt["id"])
+
+    await rep.app.renamer.process(job)
+    await settle(rep)
+
+    assert job.state == "done" and len(rep.client.files) == 1
+    assert [(mid, max_bytes) for mid, _dest, max_bytes in rep.client.downloaded_to] == [(JOB_MSG, None)]  # the rename's own, of the whole file
+    report, offer = texts(rep)
+    assert report_lines(report) == expected_lines(True, True, True) and "One Piece - E05.mkv" in report and is_offer(offer)
 
 
 # ---------------------------------------------------------------------------
