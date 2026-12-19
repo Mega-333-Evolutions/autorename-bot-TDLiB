@@ -16,3 +16,7 @@ class FormatError(Exception):
 
 class UserbotError(Exception):
     """The userbot could not do what it was asked; the text says why and is meant to be shown."""
+
+
+class MessageGone(UserbotError):
+    """The message of the Database Channel is not there any more (deleted since it was looked at)."""

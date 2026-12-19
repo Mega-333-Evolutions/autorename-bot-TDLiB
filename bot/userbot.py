@@ -7,7 +7,8 @@ Database Channel:
   count: the apps of Telegram do not show every character of a file name, so the name a person reads on a file is not always the name it has);
 * swap the file of a message for another one (the flow does it for every message that has the file).  A bot cannot edit a message that belongs
   to another bot (the file store bot puts its "Share URL" button on every file of the channel), a member with the "Edit messages of others"
-  right can.
+  right can;
+* give a message another caption (the file stays) - the flow takes the English-dub note off a file that had it (``restore_caption``).
 
 The new file reaches the userbot by way of the userbot's own chat with this bot: the bot sends the renamed episode there (Telegram points
 to the file it already has, nothing is uploaded again) with a one-time token as its caption, the userbot finds that message, edits the
@@ -24,13 +25,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import unicodedata
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from telethon import TelegramClient, errors, functions, types, utils
 from telethon.extensions import html as tl_html
 from telethon.sessions import StringSession
 
-from .errors import UserbotError
+from .errors import MessageGone, UserbotError
 from .parser import split_ext
 
 log = logging.getLogger(__name__)
@@ -267,19 +268,44 @@ class Userbot:
             if not same_file(file_name_of(before), name):
                 raise UserbotError("That message of the Database Channel does not hold a file with this name any more, so it is left alone.")
             helper = await self._helper(bot, token)
-            media = utils.get_input_media(helper.media)
-            text, entities = tl_html.parse(caption)
-            try:
-                await self.client(functions.messages.EditMessageRequest(peer=peer, id=message_id, message=text, entities=entities, media=media))
-            except errors.MessageNotModifiedError:
-                pass  # it holds this file with this caption already
-            except errors.FloodWaitError as exc:
-                raise UserbotError(f"Telegram asks the userbot to wait {getattr(exc, 'seconds', '?')} seconds.") from exc
-            except errors.RPCError as exc:
-                name = type(exc).__name__
-                raise UserbotError(f"Telegram refused the userbot ({name}). {_EDIT_HINTS.get(name) or str(exc)[:200]}") from exc
+            await self._edit(peer, message_id, caption, utils.get_input_media(helper.media))
             got = await self._verify(peer, message_id, helper)
             return got is not None and bool(getattr(before, "reply_markup", None)) and not getattr(got, "reply_markup", None)
+
+    async def restore_caption(self, channel: int, message_id: int, *, caption_for: Callable[[str], str], marker: str) -> Tuple[bool, bool]:
+        """Give message ``message_id`` of ``channel`` the caption ``caption_for(the name of its file)`` (HTML) - the caption only, the file stays and
+        the message keeps its id - when its caption still has ``marker``; a message that has no such text any more (somebody changed it) is left
+        alone.  ``(changed, buttons lost)``: whether the caption was changed, and whether Telegram took the buttons off the message with the edit.
+        ``MessageGone`` when the message is not in the channel any more."""
+        async with self._lock:
+            await self._ready()
+            peer = await self._peer(channel)
+            before = await self._read(peer, message_id)
+            name = file_name_of(before)
+            if not name or marker not in (getattr(before, "message", "") or ""):
+                return False, False
+            await self._edit(peer, message_id, caption_for(name))
+            try:
+                got = await self.client.get_messages(peer, ids=message_id)
+            except errors.RPCError as exc:
+                log.info("could not read the message again after the caption was changed: %s", type(exc).__name__)
+                got = None
+            return True, got is not None and bool(getattr(before, "reply_markup", None)) and not getattr(got, "reply_markup", None)
+
+    async def _edit(self, peer: Any, message_id: int, caption: str, media: Any = None) -> None:
+        """Edit message ``message_id``: its caption (HTML) and, when ``media`` is given, its file too.  What Telegram refuses is a ``UserbotError``
+        that says what the owner can do about it."""
+        text, entities = tl_html.parse(caption)
+        extra = {} if media is None else {"media": media}
+        try:
+            await self.client(functions.messages.EditMessageRequest(peer=peer, id=message_id, message=text, entities=entities, **extra))
+        except errors.MessageNotModifiedError:
+            pass  # it holds this file with this caption already
+        except errors.FloodWaitError as exc:
+            raise UserbotError(f"Telegram asks the userbot to wait {getattr(exc, 'seconds', '?')} seconds.") from exc
+        except errors.RPCError as exc:
+            kind = type(exc).__name__
+            raise UserbotError(f"Telegram refused the userbot ({kind}). {_EDIT_HINTS.get(kind) or str(exc)[:200]}") from exc
 
     async def _read(self, peer: Any, message_id: int) -> Any:
         try:
@@ -287,7 +313,7 @@ class Userbot:
         except errors.RPCError as exc:
             raise UserbotError(f"The userbot could not read the message ({type(exc).__name__}).") from exc
         if message is None:
-            raise UserbotError("That message is not in the Database Channel any more.")
+            raise MessageGone("That message is not in the Database Channel any more.")
         return message
 
     async def _helper(self, bot: str, token: str) -> Any:

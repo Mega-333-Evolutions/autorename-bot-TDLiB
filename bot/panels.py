@@ -531,27 +531,34 @@ def track_report_text(name: str, flags: Optional[Tuple[bool, bool, bool]]) -> st
 # a file or a picture that came alone: what to do with it
 # ---------------------------------------------------------------------------
 
-ONE_PREFIX = "one"  # one:<id of the file's message>:<f:<format id> | a | t | c | i | d | e>
+ONE_PREFIX = "one"  # one:<id of the file's message>:<f:<format id> | m | b | a | t | c | i | d | e>   (m: the manual formats, b: back from them)
 IMAGE_PREFIX = "im"  # im:<id of the picture's message>:<action>:<what is done so far>[:<argument>]
 _PICTURE_STATE = re.compile(r"(?:s(\d{1,6})x(\d{1,6}))?(?:t(\d{1,12}))?(r)?")
 
 
 def file_menu(name: str, size: str, manual: Sequence[Dict[str, Any]], auto: Optional[Dict[str, Any]], file_id: int) -> Panel:
-    """What to do with a file that was sent alone: rename it with a manual format or the auto format, or look into it.
+    """What to do with a file that was sent alone: rename it with a manual format (the button Manual rename opens the list of them, see
+    ``manual_menu``) or the auto format, or look into it.
 
     ``file_id`` is the id of the file's message: the buttons carry it, so the menu needs no memory on the bot's side."""
     head = f"{ONE_PREFIX}:{file_id}"
     text = (
         f"📄 <b>What should I do with this file?</b>\n<code>{esc(clip(name, 100))}</code> · {esc(size)}\n\n"
-        + ("✋ <b>Manual rename</b>: tap one of your formats.\n" if manual else "✋ <b>Manual rename</b>: you have no manual formats yet (see /formats).\n")
+        + ("✋ <b>Manual rename</b>: you choose one of your formats.\n" if manual else "✋ <b>Manual rename</b>: you have no manual formats yet (see /formats).\n")
         + (f"🤖 <b>Autorename</b>: renames it with <b>{esc(clip(auto['name'], 30))}</b>." if auto else "🤖 <b>Autorename</b>: renames it with the default template.")
     )
-    rows = _format_buttons(manual, f"{head}:f")
-    rows.append([("🤖 Autorename", f"{head}:a")])
+    rows: List[Row] = [([("✋ Manual rename", f"{head}:m")] if manual else []) + [("🤖 Autorename", f"{head}:a")]]
     rows.append([("🎧 Tracks", f"{head}:t"), ("🔎 Check", f"{head}:c"), ("ℹ️ MediaInfo", f"{head}:i")])
     rows.append([("📡 DC", f"{head}:d"), ("🖼 Ethumb", f"{head}:e")])
     rows.append([("✖ Close", "x:close")])
     return text, rows
+
+
+def manual_menu(name: str, size: str, manual: Sequence[Dict[str, Any]], file_id: int) -> Panel:
+    """The manual formats of a file's menu, behind its Manual rename button: tapping one renames the file with it, Back is the menu again."""
+    head = f"{ONE_PREFIX}:{file_id}"
+    text = f"✋ <b>Manual rename</b>\n<code>{esc(clip(name, 100))}</code> · {esc(size)}\n\nChoose the format to rename it with."
+    return text, _format_buttons(manual, f"{head}:f") + [[("◀ Back", f"{head}:b"), ("✖ Close", "x:close")]]
 
 
 @dataclass(frozen=True)

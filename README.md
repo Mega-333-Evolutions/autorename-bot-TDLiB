@@ -27,7 +27,7 @@ Send a file → it is downloaded, renamed, optionally tagged / trimmed, and sent
 | File type | **Same as original / Document / Video / Audio** (`/filetype`). The extension stays the same, except that an **`.mp4` goes out as an `.mkv`** (a real one, see *MP4 files become MKV*) |
 | Caption & thumbnail | Caption template: **format it in Telegram like any message** (bold, italic, links, …) and that formatting is kept; the default is the new name in **bold**. Custom thumbnail, automatic video-frame thumbnail otherwise. Every format has its own, and they are edited only on the format's screen in `/format` (the `/start` menu has no Template, Caption or Thumbnail buttons, and a photo you send is never made a thumbnail by itself: its menu has **Set thumbnail**, where you pick the format) |
 | Metadata and tracks | **Default metadata** (`/metadata` panel): titles to write into the files, and **Keep Audio / Keep Subtitle**, which keeps only the listed tracks, in your order (stream copy, nothing is re-encoded). A format copies it with one tap: **Apply default metadata** |
-| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel (`.mkv` or `.mp4`) is found by the userbot and swapped in place, whatever the post check says (see *The userbot*). After either kind of replacement it asks whether to **notify the channel's subscribers** (see *Telling the subscribers*) |
+| Database Channel | Set `DB_CHANNEL` and `COMMUNICATION_CHAT` and every episode you rename with `/rename` can go on to your **Database Channel** (Yes / No): copied inside Telegram, nothing is downloaded or uploaded again. A manual format's **Channel** option then makes the **channel post bot** publish it there (see *Uploading to the Database Channel*). It first checks whether the episode is **posted already** and offers to replace it (see *Is it posted already?*); with `USERBOT_SESSION` a same-named file in the Database Channel (`.mkv` or `.mp4`) is found by the userbot and swapped in place, whatever the post check says (see *The userbot*). An episode that sits in a post of a **range of episodes** (*Episodes 361 to 380*) never has its link replaced: its file is swapped in place and gets the **English-dub note** (see *Posts of a range of episodes*). After either kind of replacement it asks whether to **notify the channel's subscribers** (see *Telling the subscribers*) |
 | Track report | After a **manual** rename the bot reports whether the episode has **English audio**, **Japanese audio** and **English subtitles** (Yes / No each; English subtitles are checked by language, not just "any subtitles", and a *Signs & Songs* track does not count), see *Track report* |
 | Episode order | `/sequence` → send files in any order → `/sort`: they come back in episode order (season, then episode, then quality), with the **missing** and **repeated** episodes listed. After a batch of renames the bot also offers to do this by itself (**Yes / No / Send more**), and puts the text messages you sent among the files back in their places if you want |
 | Inspect | `/check` (what the bot reads from a name and caption), `/tracks`, `/mediainfo` (everything MediaInfo can read, on a **Telegraph page**), `/dc` (the data center a file is stored on) |
@@ -259,7 +259,7 @@ Ref: a1b2c3
 
 `Title`, `Season` and `Episode` are read from the **renamed** file name (no season in the name means season 1). The channel post bot answers *message
 received*, reads the channel and answers **Episode check finished** with `Found: yes` (and the post: `Message`, `Post` link, `Banner`, `Button`) or
-`Found: no`. It gets the season **only from the banner posts** (`🎬Title : Black Clover Season 2`): the episode posts under a banner belong to that
+`Found: no`; a post that holds a **range of episodes** also has a `Range: 361 to 380` line (see *Posts of a range of episodes*). It gets the season **only from the banner posts** (`🎬Title : Black Clover Season 2`): the episode posts under a banner belong to that
 season, titles are matched loosely, and season 2 episode 22 never matches season 3 episode 22.
 
 * **Not posted** - or the check could not be made, or nobody answered (20 seconds for *received*, 150 for the result): the usual *Upload this
@@ -312,6 +312,8 @@ replaced and what was not, with the reason, and **🔁 Try again** goes through 
 | yes | no (no such file, no userbot, or the userbot could not look: the message says why) | **Replace the link**, as above: upload as a new post, the channel post bot swaps the link of the button |
 | no (or not asked: no Channel, no episode number; or the first check could not be made) | yes | **The swap**, the same one. The question reads *♻️ This file is already in the Database Channel* (no post is spoken of: none is known), and the channel post bot is told nothing; **No** works as above |
 | no (as above) | no (no such file, no userbot, or the userbot could not look: the message says why) | the usual *Upload this episode…* question |
+| yes, in a post of a **range of episodes** | yes | **The swap**, and the file also gets the **English-dub note** (see *Posts of a range of episodes*). The link of a range is never replaced |
+| yes, in a post of a range of episodes | no (as above) | the usual *Upload this episode…* question, with a line that says the link of a range is never replaced |
 
 The message of the swap says which file is replaced (with a link to it; with several: how many, and which), shows the steps (*sending the file to the userbot's chat*,
 *the userbot is replacing the file*, or *the files (2 of 3)*) and ends with *Replaced in the Database Channel*; if it fails it says why and offers **🔁 Try again**
@@ -330,6 +332,43 @@ Notes: the second check relies on Telegram's search by file name in the channel:
 the bare name) and collects **every** file with that exact name (or its `.mkv` / `.mp4` twin) that these searches find, newest first. A user account cannot set
 inline buttons, so after a swap Telegram may take the file store's **🔁 Share URL** button off that message; the link still works and the result message says so
 when it happens. Without `USERBOT_SESSION` nothing changes: a posted episode always gets the replace-the-link way and nothing is searched in the Database Channel.
+
+#### Posts of a range of episodes (the English-dub note)
+
+Some channels do not post an episode at a time: a post holds a **range** (*Episodes 361 to 380*, one button *Download Episodes 361 to 380*), and only the
+first episodes may be dubbed in English; the rest are Japanese with English subtitles. For an episode that is only in such a post the channel post bot
+answers the check with one more line, `Range: 361 to 380` (a post of one episode never has it). The post is found the way every post is (by the banner, the
+season and the episode); then:
+
+* The link of a ranged post is the link of the **whole range**, so it is **never replaced**. The question is the same one (*♻️ This episode is in a post of a
+  range of episodes*, with the range and the file or files of the Database Channel), **Yes** swaps the file of the Database Channel **in place** (the same
+  swap as above, every file of that name) and there is no *Replace the link instead* button. The post is not touched.
+* The swapped file gets a caption of its own: its **name in bold**, a blank line, and the **English-dub note, in bold**:
+
+  > **[S01E1155] One Piece [1080p]**
+  >
+  > **Only 1155 episodes are available in English dub as of now. When new English-dubbed episodes come out, they will be uploaded.**
+  >
+  > **The below 👇 episodes are Japanese with English sub**
+
+  The number is the episode of the file ("08" is 8). The words are `DUB_NOTE` in `bot/dubnote.py`.
+* The note is on **one episode only, per channel**: the newest one that was replaced. Replace another ranged episode of that channel and the file that had the
+  note gets its **default caption** back (its name in bold; the userbot changes the caption only, the file stays) while the file just replaced gets the note:
+  replace 1155 and then 1156 (or 1160), and 1155 is its name again while 1156 (or 1160) has the note. An **older** episode (1155 after 1160) gets the default
+  caption and the note **stays** where it is, because the note says how many episodes are dubbed and that belongs to the newest one. Seasons count first
+  (season 2 is newer than season 1, whatever the numbers of the episodes). The same episode replaced again keeps the note.
+* Where the note is, is remembered **for each channel of the channel post bot** in the table of settings of the database (the key `dubnote:<channel>`), so
+  a restart does not lose it. A file that the note could not be taken off (Telegram refused, a timeout) is said in the result and tried again with the next
+  replacement; a message that is gone is forgotten. Two replacements at once go one after the other (*Another episode is being replaced first…*).
+* The result says what happened to the note (*📝 The English-dub note moved here from episode 1155 (message 300)*, *… stays on episode 1160 (message 330): this
+  episode is older, so its file has the default caption*). The usual question about notifying the subscribers follows it, and the channel post bot replies to
+  the post of the range.
+* **No file of that name in the Database Channel** (or no userbot, or the userbot could not look): there is nothing to swap and the link is not replaced, so
+  the usual *Upload this episode…* question comes with a line that says so (*This episode is in a post of a range of episodes (361 to 380), whose link is
+  never replaced. …*).
+
+The channel post bot has to be a version that sends the `Range:` line (its README, *Posts of a range of episodes*); an answer without it is a post of one
+episode, and everything works as before, with no note.
 
 #### Telling the subscribers after a replacement
 
@@ -418,7 +457,8 @@ You do not have to type `/rename` for one file, nor reply to it to look into it.
 album), so the bot can tell it from **one file** on its own: when a file comes and no other follows within `SINGLE_FILE_WAIT` seconds (3 by default), the
 bot asks what to do with it, as a reply to the file:
 
-* your **manual formats**, one button each: the file is renamed with that format;
+* **✋ Manual rename** (shown when you have manual formats): opens the list of your manual formats, one button each. Tap one and the file is renamed with
+  that format; **◀ Back** returns to the menu;
 * **🤖 Autorename**: the file is renamed with your auto format (the message names the one in use);
 * **🎧 Tracks · 🔎 Check · ℹ️ MediaInfo · 📡 DC · 🖼 Ethumb**: the same as replying to the file with `/tracks`, `/check`, `/mediainfo`, `/dc` or `/ethumb`.
   The answer comes as a reply to the file and the menu stays, so you can go on with another tool or with the rename.
@@ -751,7 +791,7 @@ messages show a ⚠️ line saying so (the value is left empty), so a missing nu
 | *The userbot could not look for this file…*, *The file was not replaced* or *Not all the files were replaced* | The message names the reason (for several files, next to the messages it is the reason of). Usual ones: `USERBOT_SESSION` is not a complete session string (make a new one); the account is not in the Database Channel or lacks **Edit messages of others**; the account never started this bot (`/start`); the same session is used by another program (`AUTH_KEY_DUPLICATED`: make a separate string for this bot) |
 | A file failed with *can't make an MKV of it* | An `.mp4` has to be remuxed to an `.mkv` and that did not work: the reason is in the brackets (the file could not be read, ffmpeg failed, or a track would have been lost). The file is damaged or has a track Matroska cannot hold; send it again, or convert it yourself first. It is never sent as an MP4 under an `.mkv` name |
 | The track report says *English Subtitles: No* for a file that has English subtitles | A track named *Signs & Songs* (only the on-screen text and the songs) does not count; the file needs a full English track. A track counts as English by its language tag, or by the word *English* in its title when it has no tag |
-| A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename** or a manual format. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |
+| A single file is not renamed at once | A file that comes alone gets a menu first: tap **Autorename**, or **Manual rename** and then one of your formats. The bot waits `SINGLE_FILE_WAIT` seconds (3) to see whether more files follow; the first file of a forwarded batch is queued when the second one arrives. `SINGLE_FILE_WAIT=0` renames every file at once, as before |
 | No track report after a manual rename | Only videos get it, guest admins never, and `TRACK_REPORT=off` switches it off. It comes right after the episode, made from the file the bot just renamed; only a streamed rename (`STREAM_RENAME=1`) has to read the file from its chat first, which can take a moment on a big mp4 |
 | *The upload to the Database Channel failed* | The bot must be an admin of the Database Channel and allowed to post there; the message shows Telegram's reason. **Try again** repeats it |
 | *The subscribers were not notified* | The message names the reason. *I could not find episode…* means the channel post bot found no post for the title, season and episode of the renamed file (see *Is it posted already?*). *Down or not responding*: it has to be the version that knows `Announce the replaced episode`. **🔁 Try again** asks again; the episode itself is replaced already |
@@ -769,7 +809,7 @@ pip install -r requirements.txt
 export API_ID=… API_HASH=… BOT_TOKEN=… OWNER_ID=…     # needs ffmpeg + ffprobe on PATH
 python -m bot
 
-pip install -r requirements-dev.txt && pytest          # 2400+ tests, no network needed
+pip install -r requirements-dev.txt && pytest          # 2700+ tests, no network needed
 ```
 
 `pymediainfo` brings its own MediaInfo library. For `/speed` locally, install Ookla's CLI as `ookla-speedtest` (or set

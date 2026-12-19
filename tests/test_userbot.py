@@ -12,7 +12,7 @@ from telethon import errors, functions, types
 from telethon.sessions import StringSession
 
 from bot import userbot as ub
-from bot.errors import UserbotError
+from bot.errors import MessageGone, UserbotError
 from bot.userbot import Userbot, explain, file_name_of, media_key, same_file, same_name, search_queries
 
 DB = -1002000000001  # the Database Channel (as the bot numbers it)
@@ -145,9 +145,10 @@ class Account:
             assert isinstance(request, functions.messages.EditMessageRequest)
             message = next(m for m in self.channels[request.peer.channel_id] if m.id == request.id)
             if self.applies_edit:
-                new = self.docs[request.media.id.id]
-                message.media = types.MessageMediaDocument(document=new)
-                message.file = SimpleNamespace(name=file_name_of_document(new))
+                if request.media is not None:  # (an edit of the caption alone has no file)
+                    new = self.docs[request.media.id.id]
+                    message.media = types.MessageMediaDocument(document=new)
+                    message.file = SimpleNamespace(name=file_name_of_document(new))
                 message.message = request.message
                 message.entities = request.entities
                 if self.edit_drops_buttons:
@@ -872,3 +873,176 @@ async def test_a_userbot_that_is_not_logged_in_cannot_swap(bot, account):
     account.authorized = False
     with pytest.raises(UserbotError, match="not logged in any more"):
         await swapped(bot, account)
+
+
+# ---------------------------------------------------------------------------
+# a caption changed back: the file stays
+# ---------------------------------------------------------------------------
+
+MARK = "available in English dub"
+NOTED = "[S01E05] Tokyo Revengers [1080p]\n\nOnly 5 episodes are available in English dub as of now."
+
+
+def plain(name):
+    return "<b>" + name.rsplit(".", 1)[0] + "</b>"
+
+
+async def restored(userbot, message_id=11, **kw):
+    kw = {"caption_for": plain, "marker": MARK, **kw}
+    return await userbot.restore_caption(DB, message_id, **kw)
+
+
+def noted_file(account, buttons=False, caption=NOTED):
+    return account.in_channel(11, NAME, 2, caption=caption, buttons=buttons)
+
+
+async def test_a_caption_with_the_marker_is_changed_and_the_file_stays(bot, account):
+    message = noted_file(account)
+    assert await restored(bot) == (True, False)
+    request, = account.requests
+    assert isinstance(request, functions.messages.EditMessageRequest) and request.media is None  # the caption only
+    assert (request.peer.channel_id, request.id) == (REAL, 11)
+    assert request.message == "[S01E05] Tokyo Revengers [1080p]" and len(request.entities) == 1
+    assert isinstance(request.entities[0], types.MessageEntityBold) and (request.entities[0].offset, request.entities[0].length) == (0, 32)
+    assert request.reply_markup is None
+    assert message.message == request.message and message.media.document.id == 2 and message.id == 11  # (the same file, the same message)
+
+
+async def test_the_caption_is_made_for_the_name_of_the_file_of_the_message(bot, account):
+    noted_file(account)
+    names = []
+
+    def caption_for(name):
+        names.append(name)
+        return plain(name)
+
+    await restored(bot, caption_for=caption_for)
+    assert names == [NAME]
+
+
+async def test_a_message_without_the_marker_is_left_alone(bot, account):
+    message = account.in_channel(11, NAME, 2, caption="<b>[S01E05] Tokyo Revengers [1080p]</b>")
+    assert await restored(bot) == (False, False)
+    assert account.requests == [] and message.message == "<b>[S01E05] Tokyo Revengers [1080p]</b>"
+
+
+async def test_the_marker_has_to_be_there_as_written(bot, account):
+    account.in_channel(11, NAME, 2, caption=NOTED.replace("English", "english"))
+    assert await restored(bot) == (False, False)
+    assert account.requests == []
+
+
+async def test_a_message_with_no_caption_at_all_is_left_alone(bot, account):
+    account.in_channel(11, NAME, 2, caption=None)
+    assert await restored(bot) == (False, False)
+    assert account.requests == []
+
+
+async def test_a_message_without_a_file_name_is_left_alone(bot, account):
+    message = noted_file(account)
+    message.file = None
+    assert await restored(bot) == (False, False)
+    assert account.requests == []
+
+
+async def test_a_message_that_is_gone_is_said_so(bot, account):
+    with pytest.raises(MessageGone, match="not in the Database Channel any more"):
+        await restored(bot, message_id=99)
+    assert account.requests == []
+
+
+def test_a_message_that_is_gone_is_a_userbot_failure_too():
+    assert issubclass(MessageGone, UserbotError)
+
+
+async def test_a_message_that_cannot_be_read_is_a_plain_failure(bot, account):
+    noted_file(account)
+    account.read_errors = [errors.RPCError(request=None, message="x", code=400)]
+    with pytest.raises(UserbotError, match="could not read the message") as raised:
+        await restored(bot)
+    assert not isinstance(raised.value, MessageGone)
+
+
+@pytest.mark.parametrize(
+    "had, drops, lost",
+    [(True, True, True), (True, False, False), (False, True, False), (False, False, False)],
+)
+async def test_the_userbot_tells_when_telegram_took_the_buttons_off_the_caption_edit(bot, account, had, drops, lost):
+    noted_file(account, buttons=had)
+    account.edit_drops_buttons = drops
+    assert await restored(bot) == (True, lost)
+
+
+async def test_a_message_that_cannot_be_read_again_is_not_a_failure_for_the_caption(bot, account):
+    message = noted_file(account, buttons=True)
+    account.edit_drops_buttons = True
+    reads = []
+    real_read = account.get_messages
+
+    async def second_read_fails(peer, ids=None, limit=None):
+        if isinstance(peer, types.InputPeerChannel):
+            reads.append(ids)
+            if len(reads) == 2:
+                raise errors.RPCError(request=None, message="x", code=400)
+        return await real_read(peer, ids=ids, limit=limit)
+
+    account.get_messages = second_read_fails
+    assert await restored(bot) == (True, False)  # (the caption is changed; whether the buttons are gone cannot be told)
+    assert message.message == "[S01E05] Tokyo Revengers [1080p]" and len(reads) == 2
+
+
+@pytest.mark.parametrize(
+    "error, said",
+    [
+        (errors.ChatAdminRequiredError(request=None), "The userbot needs the “Edit messages of others” admin right"),
+        (errors.MessageIdInvalidError(request=None), "may be gone, or Telegram does not let anyone edit it"),
+        (errors.MessageEditTimeExpiredError(request=None), "no longer allows editing"),
+    ],
+)
+async def test_a_caption_edit_telegram_refuses_is_said_with_what_to_do(bot, account, error, said):
+    message = noted_file(account)
+    account.request_errors = [error]
+    with pytest.raises(UserbotError, match=r"^Telegram refused the userbot \(") as raised:
+        await restored(bot)
+    assert said in str(raised.value) and message.message == NOTED
+
+
+async def test_a_caption_edit_that_has_to_wait_is_said(bot, account):
+    noted_file(account)
+    account.request_errors = [errors.FloodWaitError(request=None, capture=7)]
+    with pytest.raises(UserbotError, match="wait 7 seconds"):
+        await restored(bot)
+
+
+async def test_a_caption_that_is_the_caption_already_is_no_failure(bot, account):
+    noted_file(account)
+    account.request_errors = [errors.MessageNotModifiedError(request=None)]
+    assert await restored(bot) == (True, False)
+
+
+async def test_caption_edits_are_made_one_at_a_time(bot, account):
+    noted_file(account)
+    account.in_channel(12, NAME, 3, caption=NOTED)
+    account.edit_delay = 0.05
+    await asyncio.gather(restored(bot, message_id=11), restored(bot, message_id=12), swapped_alone(bot, account))
+    assert account.most_busy == 1 and len(account.requests) == 3
+
+
+async def swapped_alone(userbot, account):
+    account.in_channel(13, NAME, 4, caption="<old>")
+    account.handed(NAME, 50)
+    return await userbot.swap(DB, 13, name=NAME, token=TOKEN, bot=BOT, caption=CAPTION)
+
+
+async def test_a_userbot_that_is_not_logged_in_cannot_restore_a_caption(bot, account):
+    noted_file(account)
+    account.authorized = False
+    with pytest.raises(UserbotError, match="not logged in any more"):
+        await restored(bot)
+
+
+async def test_a_channel_the_account_is_not_in_is_said_for_a_caption_too(bot, account):
+    account.known = set()
+    with pytest.raises(UserbotError):
+        await restored(bot)
+    assert account.requests == []

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from bot import panels
 from bot.app import FileEvent, Pending
 from bot.config import ConfigError, load_config
 
@@ -15,7 +16,7 @@ from .appkit import (
     queued, say, send, when_alone,
 )
 from .conftest import needs_ffmpeg
-from .tgfakes import FakeMessage, flat_buttons
+from .tgfakes import FakeMessage, button_rows
 
 REAL_THUMB = [SimpleNamespace(type="m")]  # stands in for a PhotoSize
 GONE = "I can't find that file any more."
@@ -63,18 +64,78 @@ async def test_a_file_that_comes_alone_gets_a_menu_and_is_not_renamed(held):
     assert all(len(data.encode()) <= 64 for data in data_of(buttons))  # Telegram's limit
 
 
-async def test_the_menu_offers_the_manual_formats_and_names_the_auto_format(held):
-    movies = await held.db.create_format(OWNER, "Movies", template="{title}", kind="manual")
-    anime = await held.db.create_format(OWNER, "Anime", template="{title} - {episode}", kind="manual")
+async def test_the_menu_has_a_manual_rename_button_not_the_formats_and_names_the_auto_format(held):
+    await held.db.create_format(OWNER, "Movies", template="{title}", kind="manual")
+    await held.db.create_format(OWNER, "Anime", template="{title} - {episode}", kind="manual")
     await held.db.create_format(OWNER, "Extra", template="{title}", kind="auto")
     await ensure_auto(held.db)
     ev = await send(held)
     await when_alone(held)
     text, buttons, _kw = ev.out[0]
-    assert "<b>Manual rename</b>: tap one of your formats" in text and "renames it with <b>" in text
-    formats = [(label, data) for label, data in flat_buttons(buttons) if ":f:" in data]
-    assert set(formats) == {("Movies", f"one:10:f:{movies['id']}"), ("Anime", f"one:10:f:{anime['id']}")}
-    assert "one:10:a" in data_of(buttons) and all(len(data.encode()) <= 64 for data in data_of(buttons))
+    assert "<b>Manual rename</b>: you choose one of your formats" in text and "renames it with <b>" in text
+    assert button_rows(buttons) == [
+        [("✋ Manual rename", "one:10:m"), ("🤖 Autorename", "one:10:a")],
+        [("🎧 Tracks", "one:10:t"), ("🔎 Check", "one:10:c"), ("ℹ️ MediaInfo", "one:10:i")],
+        [("📡 DC", "one:10:d"), ("🖼 Ethumb", "one:10:e")],
+        [("✖ Close", "x:close")],
+    ]
+    assert not [data for data in data_of(buttons) if ":f:" in data] and all(len(data.encode()) <= 64 for data in data_of(buttons))
+
+
+async def test_manual_rename_shows_the_formats_with_a_way_back_and_changes_nothing_else(held):
+    movies = await held.db.create_format(OWNER, "Movies", template="{title}", kind="manual")
+    anime = await held.db.create_format(OWNER, "Anime", template="{title} - {episode}", kind="manual")
+    await held.db.create_format(OWNER, "Extra", template="{title}", kind="auto")
+    ev = await send(held)
+    await when_alone(held)
+    cb = await click(held, OWNER, "one:10:m", msg_id=77)
+    (text, buttons), = cb.edits
+    assert "<b>Manual rename</b>" in text and f"<code>{EPISODE}</code> · 50.00 MB" in text and "Choose the format" in text
+    assert button_rows(buttons) == [
+        [("Movies", f"one:10:f:{movies['id']}"), ("Anime", f"one:10:f:{anime['id']}")],  # (the auto format is no manual one)
+        [("◀ Back", "one:10:b"), ("✖ Close", "x:close")],
+    ]
+    assert cb.answers == [(None, False)] and not cb.deleted and not held.app.queue.jobs and held.client.sent == [] and len(ev.out) == 1
+
+
+async def test_back_shows_the_menu_as_it_was(held):
+    await held.db.create_format(OWNER, "Movies", template="{title}", kind="manual")
+    await ensure_auto(held.db)
+    ev = await send(held)
+    await when_alone(held)
+    await click(held, OWNER, "one:10:m", msg_id=77)
+    cb = await click(held, OWNER, "one:10:b", msg_id=77)
+    (text, buttons), = cb.edits
+    assert (text, button_rows(buttons)) == (ev.out[0][0], button_rows(ev.out[0][1]))
+    assert cb.answers == [(None, False)] and not cb.deleted and not held.app.queue.jobs
+
+
+async def test_the_formats_can_be_opened_and_closed_again_and_again(ctx):
+    await ctx.db.create_format(OWNER, "Movies", template="{title}", kind="manual")
+    file_message(ctx)
+    seen = []
+    for data in ("one:10:m", "one:10:b", "one:10:m", "one:10:b"):
+        cb = await click(ctx, OWNER, data, msg_id=77)
+        seen.append("Choose the format" in cb.edits[-1][0])
+    assert seen == [True, False, True, False] and not ctx.app.queue.jobs and ctx.app._doing == set()
+
+
+async def test_the_menu_of_a_user_without_formats_has_no_manual_rename_button_and_opening_it_shows_the_menu_again(ctx):
+    file_message(ctx)
+    text, rows = await ctx.app._file_menu_panel(OWNER, ctx.client.messages[10])
+    assert "no manual formats yet" in text and rows[0] == [("🤖 Autorename", "one:10:a")]
+    cb = await click(ctx, OWNER, "one:10:m", msg_id=77)  # (an old menu, or the formats were all deleted since it was shown)
+    shown, buttons = cb.edits[-1]
+    assert (shown, button_rows(buttons)) == (text, rows) and cb.answers == [(None, False)] and not ctx.app.queue.jobs
+
+
+def test_the_formats_are_two_in_a_row_with_back_and_close_below_and_the_names_are_safe():
+    formats = [{"id": n, "name": f"F{n}"} for n in range(1, 6)]
+    text, rows = panels.manual_menu("A <b>&</b> B.mkv", "1 MB", formats, 10)
+    assert "<code>A &lt;b&gt;&amp;&lt;/b&gt; B.mkv</code> · 1 MB" in text
+    assert [[data for _label, data in row] for row in rows] == [
+        ["one:10:f:1", "one:10:f:2"], ["one:10:f:3", "one:10:f:4"], ["one:10:f:5"], ["one:10:b", "x:close"],
+    ]
 
 
 async def test_the_menu_is_not_shown_before_the_wait_is_over(held):
@@ -270,7 +331,9 @@ async def test_the_buttons_of_the_menu_that_was_shown_work(held):
     fmt = await held.db.create_format(OWNER, "Movies", template="{title} E{episode}", kind="manual")
     ev = await send(held)
     await when_alone(held)
-    (rename,) = [data for data in data_of(ev.out[0][1]) if data.startswith("one:10:f:")]  # the button of the format, as it was shown
+    assert "one:10:m" in data_of(ev.out[0][1])  # the button of the formats, as it was shown
+    shown = await click(held, OWNER, "one:10:m", msg_id=77)
+    (rename,) = [data for data in data_of(shown.edits[-1][1]) if data.startswith("one:10:f:")]  # the button of the format, as it was shown
     cb = await click(held, OWNER, rename, msg_id=77)
     (job,) = held.app.queue.jobs.values()
     assert rename == f"one:10:f:{fmt['id']}" and job.fmt["id"] == fmt["id"] and job.msg_id == 10 and cb.deleted
@@ -307,7 +370,7 @@ async def test_a_manual_format_button_renames_the_file_with_that_format(ctx):
     assert "Format: <b>Movies</b>" in ctx.client.sent[0][1] and ctx.client.sent[0][2]["reply_to"] == 10
 
 
-async def test_a_button_of_a_format_that_was_deleted_makes_the_menu_again(ctx):
+async def test_a_button_of_a_format_that_was_deleted_shows_the_formats_again(ctx):
     kept = await ctx.db.create_format(OWNER, "Kept", template="{title}", kind="manual")
     gone = await ctx.db.create_format(OWNER, "Gone", template="{title}", kind="manual")
     file_message(ctx)
@@ -315,8 +378,19 @@ async def test_a_button_of_a_format_that_was_deleted_makes_the_menu_again(ctx):
     cb = await click(ctx, OWNER, f"one:10:f:{gone['id']}", msg_id=77)
     assert not ctx.app.queue.jobs and not cb.deleted and cb.alerts == ["That format no longer exists."]
     text, buttons = cb.edits[-1]
-    assert "What should I do with this file?" in text
-    assert f"one:10:f:{kept['id']}" in data_of(buttons) and f"one:10:f:{gone['id']}" not in data_of(buttons)
+    assert "Choose the format" in text
+    assert f"one:10:f:{kept['id']}" in data_of(buttons) and f"one:10:f:{gone['id']}" not in data_of(buttons) and "one:10:b" in data_of(buttons)
+
+
+async def test_when_the_last_format_was_deleted_the_menu_comes_again_without_manual_rename(ctx):
+    gone = await ctx.db.create_format(OWNER, "Gone", template="{title}", kind="manual")
+    file_message(ctx)
+    await ctx.db.delete_format(OWNER, gone["id"])
+    cb = await click(ctx, OWNER, f"one:10:f:{gone['id']}", msg_id=77)
+    text, buttons = cb.edits[-1]
+    assert cb.alerts == ["That format no longer exists."] and not ctx.app.queue.jobs
+    assert "What should I do with this file?" in text and "no manual formats yet" in text
+    assert data_of(buttons)[0] == "one:10:a" and "one:10:m" not in data_of(buttons)
 
 
 async def test_an_auto_format_is_not_a_manual_format(ctx):
@@ -335,14 +409,15 @@ async def test_someone_elses_format_is_not_there_for_you(ctx):
 
 async def test_buttons_of_a_file_that_is_gone_say_so_and_take_the_menu_away(ctx):
     ctx.client.messages[5] = FakeMessage("just words", mid=5)  # (a message that is no file)
-    for data in ("one:404:a", "one:5:a", "one:404:c", "one:5:t"):
+    for data in ("one:404:a", "one:5:a", "one:404:c", "one:5:t", "one:404:m", "one:5:m", "one:404:b", "one:5:b"):
         cb = await click(ctx, OWNER, data, msg_id=77)
         assert cb.alerts == [GONE] and cb.deleted, data
     assert not ctx.app.queue.jobs and ctx.client.sent == []
 
 
 @pytest.mark.parametrize("data", [
-    "one", "one:", "one:abc:a", "one:10", "one:10:x", "one:10:f", "one:10:f:abc", "one:10:f:1:2", "one:-3:a", "one:10:A",
+    "one", "one:", "one:abc:a", "one:10", "one:10:x", "one:10:f", "one:10:f:abc", "one:10:f:1:2", "one:-3:a", "one:10:A", "one:10:M",
+    "one:10:B", "one:10:mm", "one:abc:m", "one:-3:b",
 ])
 async def test_a_button_with_nonsense_data_does_nothing(ctx, data):
     file_message(ctx)
@@ -381,14 +456,16 @@ async def test_files_picked_from_their_menus_in_any_order_are_renamed_in_the_ord
 
 async def test_a_stranger_cannot_use_the_buttons(ctx):
     file_message(ctx, uid=STRANGER)
-    cb = await click(ctx, STRANGER, "one:10:a")
-    assert not ctx.app.queue.jobs and cb.edits == [] and not cb.deleted and ctx.client.sent[-1][0] != STRANGER
+    for data in ("one:10:a", "one:10:m", "one:10:b"):
+        cb = await click(ctx, STRANGER, data)
+        assert not ctx.app.queue.jobs and cb.edits == [] and not cb.deleted and ctx.client.sent[-1][0] != STRANGER, data
 
 
-async def test_tapping_a_button_leaves_a_prompt_that_was_open(ctx):
+@pytest.mark.parametrize("data", ["one:10:c", "one:10:m", "one:10:b"])
+async def test_tapping_a_button_leaves_a_prompt_that_was_open(ctx, data):
     ctx.app.pending[OWNER] = Pending(kind="img:resize", chat_id=OWNER, msg_id=5, back="", is_photo=False, expires=time.time() + 100)
     file_message(ctx)
-    await click(ctx, OWNER, "one:10:c")
+    await click(ctx, OWNER, data)
     assert OWNER not in ctx.app.pending
 
 

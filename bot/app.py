@@ -270,7 +270,7 @@ class App:
         self.renamer.on_renamed = self._sort_noted
         self.renamer.on_result = self._note_result
         # uploading a manually renamed episode to the Database Channel (and having it published) needs both chats
-        self.dbflow: Optional[DbFlow] = DbFlow(client, cfg) if cfg.upload_enabled else None
+        self.dbflow: Optional[DbFlow] = DbFlow(client, cfg, db=db) if cfg.upload_enabled else None
         if self.dbflow is not None or cfg.track_report:
             self.renamer.on_delivered = self._after_manual
         self._warned: Set[int] = set()
@@ -899,8 +899,15 @@ class App:
             await self.db.get_auto_format(uid), msg.id,
         )
 
+    async def _manual_panel(self, uid: int, msg: Any) -> panels.Panel:
+        """The manual formats of the file's menu to choose from (the menu itself when there are none)."""
+        manual = await self.db.list_formats(uid, "manual")
+        if not manual:
+            return await self._file_menu_panel(uid, msg)
+        return panels.manual_menu(original_name_of(msg), human_size(int(msg.file.size or 0)), manual, msg.id)
+
     async def _file_menu(self, event: Any) -> None:
-        """What to do with the file that was sent alone: the manual formats, Autorename, and the tools (tracks, check, ...)."""
+        """What to do with the file that was sent alone: Manual rename (its formats), Autorename, and the tools (tracks, check, ...)."""
         text, rows = await self._file_menu_panel(event.sender_id, event.message)
         await event.reply(text, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False)
 
@@ -2540,7 +2547,7 @@ class App:
         """``one:<id of the file's message>:<action>[:<format id>]``: a button of the menu of a lone file (see ``panels.file_menu``)."""
         action = parts[2] if len(parts) > 2 else ""
         if not (len(parts) > 2 and parts[1].isdigit() and (
-            action in ONE_FILE_ACTIONS or action == "a" or (action == "f" and len(parts) == 4 and parts[3].isdigit())
+            action in ONE_FILE_ACTIONS or action in ("a", "m", "b") or (action == "f" and len(parts) == 4 and parts[3].isdigit())
         )):
             await event.answer()
             return
@@ -2563,11 +2570,16 @@ class App:
 
     async def _one_action(self, event: Any, uid: int, msg: Any, action: str, fid: str) -> None:
         file_event = FileEvent(self.client, msg)  # what the bot says goes to the file, as a reply
+        if action in ("m", "b"):  # Manual rename shows the formats; Back shows the menu again
+            text, rows = await (self._manual_panel(uid, msg) if action == "m" else self._file_menu_panel(uid, msg))
+            await self._edit_panel(event, text, rows)
+            await event.answer()
+            return
         if action in ("a", "f"):
             if action == "f":
                 fmt = await self.db.get_format(uid, int(fid))
-                if fmt is None or fmt["kind"] != "manual":  # deleted since the menu was made: the menu is made again
-                    text, rows = await self._file_menu_panel(uid, msg)
+                if fmt is None or fmt["kind"] != "manual":  # deleted since the menu was made: the formats are shown again
+                    text, rows = await self._manual_panel(uid, msg)
                     await self._edit_panel(event, text, rows)
                     await event.answer("That format no longer exists.", alert=True)
                     return

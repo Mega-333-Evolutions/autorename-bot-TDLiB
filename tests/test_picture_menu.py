@@ -112,6 +112,7 @@ def test_every_button_fits_telegrams_limit_even_with_the_biggest_numbers():
         panels.image_menu(target, Picture(size=(99999, 99999), thumb=999_999_999))[1], panels.image_menu(target, big)[1],
         panels.thumb_kind_menu(target, big)[1], panels.thumb_format_menu(target, big, "manual", formats)[1],
         panels.resize_prompt(target, big, RESIZE_MAX_SIDE)[1], panels.file_menu("x" * 300, "1 GB", formats * 4, formats[0], target)[1],
+        panels.manual_menu("x" * 300, "1 GB", formats * 4, target)[1],
     ]
     for rows in every:
         for row in rows:

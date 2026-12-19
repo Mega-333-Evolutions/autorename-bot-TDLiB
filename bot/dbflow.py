@@ -52,6 +52,12 @@ the post that has it, or ``Found: no``.
     successfully" or "notice failed: <reason>" (the same Ref / reply conventions).  A channel keeps one notice: whatever is posted in it or
     replaced in it afterwards deletes the earlier one.  The channel post bot does that itself when it replaces a link; a swap never reaches it, so
     No writes the same message with ``Notify: no`` for a swap (nothing is posted, the earlier notice is deleted).  Try again repeats the message.
+12. A post that holds a RANGE of episodes ("Episodes 361 to 380", one button for the whole range) has the episode too, but its link is the link of
+    the range: it is never replaced (the channel post bot says so with a ``Range:`` line in its answer to the check).  When the userbot finds the
+    file in the Database Channel, Yes swaps it in place as in 10, and its caption gets the English-dub note under the file name, all in bold
+    (``dubnote``); the file that had the note until now gets its default caption back, so the note is on the newest replaced episode only (an
+    older episode gets the default caption and the note stays where it is).  Where the note is, is kept for each channel in the database.  With no
+    such file the usual upload offer comes, with a line that says why the post is not asked about.
 Guest admins are never asked anything (see ``App._offer_upload``).
 
 Nothing about a running upload or deletion is stored: the buttons carry what is needed, and a restart in the middle just leaves
@@ -70,7 +76,8 @@ from urllib.parse import unquote
 from . import panels
 from .config import Config
 from .db import DEFAULT_CAPTION
-from .errors import UserbotError
+from .dubnote import NOTE_MARKER, Holder, Notes, episode_number, note_caption
+from .errors import MessageGone, UserbotError
 from .parser import parse_info, render_caption, split_ext
 from .tg import errors
 from .utils import clip, esc
@@ -81,6 +88,7 @@ PREFIX = "dbu"  # callback data: dbu:y:<chat>:<message>:<channel or 0> (Yes), db
 #                 dbu:d:<copy>:<channel>:<post> (🗑 Delete post), dbu:dy:<copy>:<channel>:<post>:<that message> (Yes), dbu:dn (No);
 #                 dbu:r:<chat>:<message>:<channel>:<post> (Yes, replace the post that has the episode), dbu:rr:<copy>:<channel>:<post> (Try again);
 #                 dbu:m:<chat>:<message>:<file of the Database Channel>[:<channel>:<post>] (Yes, swap that file for the episode, with the userbot);
+#                 dbu:w:<chat>:<message>:<file of the Database Channel>:<channel> (the same, for an episode in a post of a range: with the English-dub note);
 #                 dbu:q:<y|n>:<file of the Database Channel>:<channel>:<l|s> (Notify the channel's subscribers? Yes / No; l: the link was
 #                 replaced, s: the file was swapped)
 ACK_WAIT = 60.0  # seconds the channel post bot has to say "message received" before it counts as down
@@ -235,6 +243,7 @@ class Found:
     link: str = ""  # ... as a link
     banner: str = ""  # the banner (title and season) it stands under
     button: str = ""  # the name of the button that has the link of the episode
+    span: str = ""  # "361 to 380" when the post holds a range of episodes (its link is the link of the range: it is never replaced); else empty
 
 
 def read_check(reply: str) -> Tuple[Optional[Found], str]:
@@ -246,7 +255,11 @@ def read_check(reply: str) -> Tuple[Optional[Found], str]:
     number = line_of("message", reply)
     if not re.fullmatch(r"[0-9]{1,12}", number) or int(number) <= 0:
         return None, note
-    return Found(int(number), line_of("post", reply), line_of("banner", reply), line_of("button", reply).split(" → ")[0].strip()), note
+    span = re.fullmatch(r"([0-9]{1,5})\s+to\s+([0-9]{1,5})", line_of("range", reply), re.IGNORECASE)
+    return Found(
+        int(number), line_of("post", reply), line_of("banner", reply), line_of("button", reply).split(" → ")[0].strip(),
+        f"{span.group(1)} to {span.group(2)}" if span else "",
+    ), note
 
 
 def default_caption(name: str) -> str:
@@ -254,10 +267,13 @@ def default_caption(name: str) -> str:
     return render_caption(DEFAULT_CAPTION, {"filename": split_ext(name)[0]})[:1000]
 
 
-def swap_data(target: int, sent_id: int, same: int, channel: int, post: int) -> str:
+def swap_data(target: int, sent_id: int, same: int, channel: int, post: int, note: bool = False) -> str:
     """The data of the Yes button that swaps the file of message ``same`` of the Database Channel for the episode.  It names the post that has
     the episode as well (when there is one, and when that fits Telegram's limit): a failure can then offer to replace the link of that post
-    instead."""
+    instead.  ``note``: the post holds a range of episodes: the file gets the English-dub note too (``w``), and the link of that post is never
+    replaced, so the data names the channel (the note is kept for each one) and not the post."""
+    if note:
+        return f"{PREFIX}:w:{target}:{sent_id}:{same}:{channel}"
     short = f"{PREFIX}:m:{target}:{sent_id}:{same}"
     full = f"{short}:{channel}:{post}"
     return full if channel and post and len(full.encode()) <= CALLBACK_MAX else short
@@ -426,18 +442,58 @@ def replace_question_text(
     return "\n".join(line for line in lines if line)
 
 
-def swapped_text(name: str, same: int, same_link: str = "", buttons_lost: bool = False, post: bool = True) -> str:
-    """The file of a message of the Database Channel is the episode now.  ``post``: a post that has the episode is known (and was left alone)."""
+def range_question_text(
+    name: str, ask: Optional[Ask], found: Found, same: Optional[int] = None, extra: str = "", same_link: str = "", more: Sequence[Tuple[int, str]] = (),
+) -> str:
+    """The question for an episode that is in a post of a range of episodes (``found.span``).  The link of such a post is the link of the whole
+    range, so it is never replaced: only the file of the Database Channel (``same``; ``more``: the other messages that have a file of this name)
+    is swapped, and it gets the English-dub note.  The arguments are those of ``replace_question_text``."""
+    several = [(same or 0, same_link), *more] if more else []
+    where = f"🎞 Season {ask.season}, episode {esc(ask.episode)}" if ask is not None else "🎞 This episode"
+    if found.banner:
+        where += f" - in <b>{esc(clip(found.banner, 100))}</b>"
+    lines = ["♻️ <b>This episode is in a post of a range of episodes</b>", _name(name), where]
+    post = f"episodes {esc(found.span)}"
+    lines.append(f'📎 <a href="{esc(found.link)}">The post</a>: {post}' if re.fullmatch(r"https?://[^\s\"<>]+", found.link) else f"📎 The post: {post}")
+    if found.button:
+        lines.append(f"🔘 Its button: <b>{esc(clip(found.button, 80))}</b>")
+    if several:
+        lines.append(f"🗂 The same file is in the Database Channel {len(several)} times: {_message_refs(several)}")
+    else:
+        lines.append(f"🗂 The same file is in the Database Channel: {_message_ref(same or 0, same_link)}")
+    lines.append(extra)
+    note = "The English-dub note is on the newest episode only: it moves to " + ("these files" if several else "this file") + " unless the file that has it is for a newer episode."
+    if several:
+        lines.append(
+            f"Do you want to replace all {len(several)} of them with this file? Each one is swapped in place, so the link of the range stays the same and the post is not touched. {note}"
+        )
+    else:
+        lines.append(f"Do you want to replace it with this file? That file is swapped in place, so the link of the range stays the same and the post is not touched. {note}")
+    return "\n".join(line for line in lines if line)
+
+
+def range_alone_text(found: Found, reason: str = "") -> str:
+    """Why the usual upload offer comes for an episode that is in a post of a range of episodes: the link of such a post is never replaced, and
+    ``reason`` says why no file of the Database Channel can be swapped instead."""
+    first = f"ℹ️ This episode is in a post of a range of episodes ({esc(found.span)}), whose link is never replaced."
+    return f"{first} {reason}" if reason else first
+
+
+def swapped_text(
+    name: str, same: int, same_link: str = "", buttons_lost: bool = False, post: bool = True, caption: str = "default caption", extra: Sequence[str] = ()
+) -> str:
+    """The file of a message of the Database Channel is the episode now.  ``post``: a post that has the episode is known (and was left alone).
+    ``caption``: what its caption is (the English-dub note makes it another one); ``extra``: more lines for the end."""
     lines = [
         "✅ <b>Replaced in the Database Channel</b>",
         _name(name),
-        f"🗂 The file of {_message_ref(same, same_link)} is this episode now (default caption).",
+        f"🗂 The file of {_message_ref(same, same_link)} is this episode now ({caption}).",
         "Its link is the same as before, so the post keeps working; the post was not touched."
         if post else "Its link is the same as before, so whatever points to it keeps working.",
     ]
     if buttons_lost:
         lines.append("⚠️ Telegram took the buttons off that message with the edit (a user account cannot set buttons). The link still works.")
-    return "\n".join(lines)
+    return "\n".join([*lines, *extra])
 
 
 def swap_failed_text(name: str, reason: str) -> str:
@@ -448,26 +504,30 @@ def _took_buttons_off(lost: Sequence[Tuple[int, str]]) -> str:
     return f"⚠️ Telegram took the buttons off {_message_refs(lost)} with the edit (a user account cannot set buttons). The links still work."
 
 
-def swapped_many_text(name: str, done: Sequence[Tuple[int, str]], lost: Sequence[Tuple[int, str]] = (), post: bool = True) -> str:
+def swapped_many_text(
+    name: str, done: Sequence[Tuple[int, str]], lost: Sequence[Tuple[int, str]] = (), post: bool = True, caption: str = "default caption",
+    extra: Sequence[str] = (),
+) -> str:
     """Every file of the Database Channel that has this name is the episode now (``done``: ``(message id, link)`` of each, newest first;
-    ``lost``: the ones Telegram took the buttons off).  ``post``: a post that has the episode is known (and was left alone)."""
+    ``lost``: the ones Telegram took the buttons off).  ``post``: a post that has the episode is known (and was left alone).  ``caption`` and
+    ``extra`` as in ``swapped_text``."""
     lines = [
         "✅ <b>Replaced in the Database Channel</b>",
         _name(name),
-        f"🗂 All {len(done)} files of this name are this episode now (default caption): {_message_refs(done)}.",
+        f"🗂 All {len(done)} files of this name are this episode now ({caption}): {_message_refs(done)}.",
         "Their links are the same as before, so the post keeps working; the post was not touched."
         if post else "Their links are the same as before, so whatever points to them keeps working.",
     ]
     if lost:
         lines.append(_took_buttons_off(lost))
-    return "\n".join(lines)
+    return "\n".join([*lines, *extra])
 
 
 def swap_some_text(
-    name: str, done: Sequence[Tuple[int, str]], failed: Sequence[Tuple[int, str, str]], lost: Sequence[Tuple[int, str]] = ()
+    name: str, done: Sequence[Tuple[int, str]], failed: Sequence[Tuple[int, str, str]], lost: Sequence[Tuple[int, str]] = (), extra: Sequence[str] = ()
 ) -> str:
     """Not every file of the Database Channel that has this name was swapped.  ``failed``: ``(message id, link, why)`` of each that was not; the
-    ones with one reason are one line."""
+    ones with one reason are one line.  ``extra``: more lines, before the last one."""
     lines = ["⚠️ <b>Not all the files were replaced</b>" if done else "❌ <b>The files were not replaced</b>", _name(name)]
     if done:
         lines.append(f"🗂 Replaced ({len(done)} of {len(done) + len(failed)}): {_message_refs(done)}")
@@ -480,8 +540,16 @@ def swap_some_text(
         lines.append(f"❌ … and {sum(len(m) for m in list(reasons.values())[4:])} more, for other reasons.")
     if lost:
         lines.append(_took_buttons_off(lost))
+    lines += extra
     lines.append("The post was not touched." + (" Try again goes through all of them once more; the ones that are done stay as they are." if done else ""))
     return "\n".join(lines)
+
+
+def _holder_text(holder: Holder, ask: Ask, db: int) -> str:
+    """Where the English-dub note is, for a line of a message: ``episode 1155 (message 300)``; the season is named when it is not the one of ``ask``."""
+    label = f"episode {holder.episode}" if holder.season == ask.season else f"season {holder.season}, episode {holder.episode}"
+    refs = _message_refs([(number, channel_link(db, number)) for number in holder.messages])
+    return f"{label} ({refs})" if refs else label
 
 
 def replaced_text(name: str, reply: str) -> str:
@@ -674,7 +742,7 @@ class Flow:
 class DbFlow:
     def __init__(
         self, client: Any, cfg: Config, *, ack_wait: float = ACK_WAIT, result_wait: float = RESULT_WAIT, delete_wait: float = DELETE_WAIT,
-        userbot: Any = None,
+        userbot: Any = None, db: Any = None,
     ):
         self.client = client
         self.cfg = cfg
@@ -691,6 +759,8 @@ class DbFlow:
         self.check_ack_wait = CHECK_ACK_WAIT
         self.check_wait = CHECK_WAIT
         self._check_lock = asyncio.Lock()  # one check at a time: the channel post bot reads the whole channel for each
+        self.notes = Notes(db)  # where the English-dub note is, for each channel (kept in the database)
+        self._note_lock = asyncio.Lock()  # the swaps that move the note go one after the other: it is on one episode only
         self.flows: Dict[str, Flow] = {}
         self._busy: Set[Tuple[int, int]] = set()  # (chat, message) of the uploads and deletions under way: a second tap does nothing
         self._tasks: Set["asyncio.Future[Any]"] = set()
@@ -745,17 +815,26 @@ class DbFlow:
             except Exception as exc:  # noqa: BLE001 - whatever goes wrong, the usual offer comes
                 log.exception("the check whether the episode is posted already went wrong")
                 extra = f"⚠️ I could not check whether this episode is already uploaded: {_why(exc)}"
-        files, why = await self._same_file(name, found is not None)  # the second check: is this very file in the Database Channel?
+        ranged = found is not None and bool(found.span)  # a post of a range of episodes: its link is the link of the range, never replaced
+        files, why = await self._same_file(name, found is not None and not ranged)  # the second check: is this very file in the Database Channel?
         same = files[0] if files else None  # (the newest: the button names it, Yes looks for the others again)
+        if ranged and same is None:  # nothing to swap, and the link is not replaced: only the usual offer is left, with the reason
+            reason = "" if why else (
+                "The userbot is not set up (USERBOT_SESSION is empty), so a file cannot be swapped in place." if not self._userbot_on()
+                else "The Database Channel has no file with this name to swap in place."
+            )
+            extra = "\n".join(line for line in (extra, range_alone_text(found, reason), why) if line)
+            found, why, ranged = None, "", False
         if found is not None or same is not None:
             if same is not None:
-                yes = swap_data(target, sent_id, same, ask.channel if found is not None else 0, found.post if found is not None else 0)
+                yes = swap_data(target, sent_id, same, ask.channel if found is not None else 0, found.post if found is not None else 0, ranged)
             else:
                 yes = f"{PREFIX}:r:{target}:{sent_id}:{ask.channel}:{found.post}"
             if len(yes.encode()) <= CALLBACK_MAX:
                 no = f"{PREFIX}:n:{target}:{sent_id}"  # the same No as the upload offer has: it asks about the Share URL
                 db = self.cfg.db_channel or 0
-                text = replace_question_text(
+                question = range_question_text if ranged else replace_question_text
+                text = question(
                     name, ask, found, same, "\n".join(line for line in (extra, why) if line),
                     channel_link(db, same) if same is not None else "", [(number, channel_link(db, number)) for number in files[1:]],
                 )
@@ -831,7 +910,7 @@ class DbFlow:
         if action in ("r", "rr"):
             await self._on_replace(event, parts)
             return
-        if action == "m":
+        if action in ("m", "w"):
             await self._on_swap(event, parts)
             return
         if action == "q":
@@ -1130,13 +1209,15 @@ class DbFlow:
     # ----------------------------------------------- swapping the file of the Database Channel (both checks true)
     async def _on_swap(self, event: Any, parts: list) -> None:
         """Yes to "This episode is already uploaded in the channel" when the same file is in the Database Channel too (``m``); Try again is
-        the same button."""
+        the same button.  ``w``: the episode is in a post of a range of episodes: the data names the channel, not the post, and the file gets the
+        English-dub note."""
+        note = parts[1] == "w"
         try:
-            if len(parts) not in (5, 7):
+            if len(parts) not in ((6,) if note else (5, 7)):
                 raise ValueError(parts)
             source_chat, source_id, same, *rest = [int(x) for x in parts[2:]]
-            channel, post = (rest[0], rest[1]) if rest else (0, 0)
-            if source_id <= 0 or same <= 0 or (rest and (channel == 0 or post <= 0)):
+            channel, post = (rest[0], rest[1] if len(rest) > 1 else 0) if rest else (0, 0)
+            if source_id <= 0 or same <= 0 or (rest and (channel == 0 or (post <= 0 and not note))):
                 raise ValueError(parts)
         except ValueError:
             await event.answer()
@@ -1155,17 +1236,26 @@ class DbFlow:
         except BaseException:
             self._busy.discard(key)
             raise
-        self._spawn(self._run_swap(key, source_chat, source_id, same, channel, post))
+        self._spawn(self._run_swap(key, source_chat, source_id, same, channel, post, note))
 
-    async def _run_swap(self, key: Tuple[int, int], source_chat: int, source_id: int, same: int, channel: int, post: int) -> None:
+    async def _run_swap(
+        self, key: Tuple[int, int], source_chat: int, source_id: int, same: int, channel: int, post: int, note: bool = False
+    ) -> None:
         """The file goes to the chat of the userbot account (the userbot has to find it there: a file belongs to one account), the userbot swaps
         it into every message of the Database Channel that has a file of this name (``same`` is the one that was asked about, the others are looked
         for again) with the default caption, newest first, and the helper message is deleted again.  A message that cannot be swapped is told, and
-        the others are swapped all the same."""
+        the others are swapped all the same.
+
+        ``note``: the episode is in a post of a range of episodes (``channel`` is the channel of the channel post bot, no post is known): the caption
+        also has the English-dub note when this episode is not older than the one that has the note, and the files that had the note get their default
+        caption back (``_move_note``).  The note is on one episode only, so these swaps go one after the other."""
         chat_id, msg_id = key
         name, user_id, helper_id = "", 0, None
-        rows = [[("🔁 Try again", swap_data(source_chat, source_id, same, channel, post) if channel and post else f"{PREFIX}:m:{source_chat}:{source_id}:{same}"),
-                 ("✖ Close", "x:close")]]
+        locked = False  # this swap holds the lock of the note
+        again = swap_data(source_chat, source_id, same, channel, post, True) if note else (
+            swap_data(source_chat, source_id, same, channel, post) if channel and post else f"{PREFIX}:m:{source_chat}:{source_id}:{same}"
+        )
+        rows = [[("🔁 Try again", again), ("✖ Close", "x:close")]]
         link = f"{PREFIX}:r:{source_chat}:{source_id}:{channel}:{post}"
         if channel and post and len(link.encode()) <= CALLBACK_MAX:
             rows.append([("📎 Replace the link instead", link)])  # the other way: upload the file as a new post and put its link on the post
@@ -1179,6 +1269,19 @@ class DbFlow:
             if userbot is None or not userbot.enabled:
                 await self._show(chat_id, msg_id, swap_failed_text(name, "The userbot is not set up (USERBOT_SESSION is empty)."), rows)
                 return
+            ask: Optional[Ask] = None
+            episode: Optional[int] = None
+            holder: Optional[Holder] = None
+            gets = False  # does this file get the note?
+            if note:
+                ask = ask_about(name, channel)
+                episode = episode_number(ask.episode) if ask is not None else None
+                if self._note_lock.locked():
+                    await self._show(chat_id, msg_id, processing_text(name, "⏳ Another episode is being replaced first…"))
+                await self._note_lock.acquire()
+                locked = True
+                holder = await self.notes.get(channel)
+                gets = episode is not None and (holder is None or (ask.season, episode) >= holder.key)  # (the newest episode has it; an older one never takes it)
             await self._show(chat_id, msg_id, processing_text(name, "⏳ Sending the file to the userbot's chat…"))
             user_id = await asyncio.wait_for(userbot.account_id(), self.swap_wait)
             username = getattr(await self.client.get_me(), "username", None)
@@ -1198,6 +1301,7 @@ class DbFlow:
                     f"The bot could not send the file to the userbot account ({type(exc).__name__}: {exc}). "
                     "That account has to start this bot (/start) first."
                 ) from exc
+            caption = note_caption(default_caption(name), episode) if gets else default_caption(name)
             done: List[Tuple[int, str]] = []  # the messages that were swapped: (id, link)
             lost: List[Tuple[int, str]] = []  # ... of which Telegram took the buttons off
             failed: List[Tuple[int, str, str]] = []  # the messages that were not: (id, link, why)
@@ -1209,7 +1313,7 @@ class DbFlow:
                 url = channel_link(self.cfg.db_channel or 0, message)
                 try:
                     took = await asyncio.wait_for(
-                        userbot.swap(self.cfg.db_channel, message, name=name, token=token, bot=username, caption=default_caption(name)), self.swap_wait
+                        userbot.swap(self.cfg.db_channel, message, name=name, token=token, bot=username, caption=caption), self.swap_wait
                     )
                 except asyncio.CancelledError:
                     raise
@@ -1228,13 +1332,16 @@ class DbFlow:
                     done.append((message, url))
                     if took:
                         lost.append((message, url))
+            lines = await self._move_note(channel, ask, episode, holder, gets, [number for number, _ in done]) if note and done else []
             if failed:
-                await self._show(chat_id, msg_id, swap_some_text(name, done, failed, lost), rows)
+                await self._show(chat_id, msg_id, swap_some_text(name, done, failed, lost, lines), rows)
                 return
-            posted = bool(channel and post)
+            posted = bool(channel and post) or note
+            how = "file name and English-dub note" if gets else "default caption"
             await self._show(
                 chat_id, msg_id,
-                swapped_text(name, done[0][0], done[0][1], bool(lost), posted) if len(done) == 1 else swapped_many_text(name, done, lost, posted),
+                swapped_text(name, done[0][0], done[0][1], bool(lost), posted, how, lines) if len(done) == 1
+                else swapped_many_text(name, done, lost, posted, how, lines),
             )
             if posted:  # (without a post that has the episode there is nobody to tell; after a failure the files are not all the new ones yet)
                 await self._ask_notify(chat_id, msg_id, name, done[0][0], channel, "s")
@@ -1249,6 +1356,8 @@ class DbFlow:
             await self._show(chat_id, msg_id, f"❌ <b>Something went wrong</b>\n{_name(name)}\n{_why(exc)}", rows)
         finally:
             self._busy.discard(key)
+            if locked:
+                self._note_lock.release()
             if helper_id:
                 try:
                     await self.client.delete_messages(user_id, [helper_id])
@@ -1256,6 +1365,75 @@ class DbFlow:
                     raise
                 except Exception as exc:  # noqa: BLE001 - at worst a message is left in the chat of the helper account
                     log.info("could not delete the helper message in the chat of the userbot: %s: %s", type(exc).__name__, exc)
+
+    async def _move_note(
+        self, channel: int, ask: Optional[Ask], episode: Optional[int], holder: Optional[Holder], gets: bool, done: List[int]
+    ) -> List[str]:
+        """After files were swapped for an episode that is in a post of a range of episodes: put the English-dub note where it belongs, and tell it
+        in lines for the result.  ``done``: the messages of the Database Channel that were swapped; ``holder``: where the note was, ``gets``: this
+        episode is not older than the one that had it, so the files just swapped have the note now.  Then the files that had it before get their
+        default caption back (the ones that could not be cleaned are remembered and tried again the next time) and where the note is, is saved.
+        An older episode changes nothing: its files have the default caption, and the note stays where it was."""
+        db = self.cfg.db_channel or 0
+        if ask is None or episode is None:
+            return ["⚠️ I could not read the episode number from the file name, so the file has its default caption and no English-dub note."]
+        if not gets and holder is not None:
+            return [f"📝 The English-dub note stays on {_holder_text(holder, ask, db)}: this episode is older, so its file has the default caption."]
+        same_episode = holder is not None and holder.key == (ask.season, episode)
+        keep: List[int] = []  # the other files of this very episode: they keep the note
+        clean: List[int] = []  # the files that have it, or may have it, and are not the episode now
+        if holder is not None:
+            keep = [n for n in holder.messages if n not in done] if same_episode else []
+            clean = [n for n in ([] if same_episode else holder.messages) + holder.stale if n not in done]
+        stale: List[int] = []  # ... of which the note could not be taken off
+        problems: List[str] = []
+        left: List[Tuple[int, str]] = []  # the ones that had no note any more
+        lost: List[Tuple[int, str]] = []  # ... and the ones Telegram took the buttons off
+        for number in clean:
+            url = channel_link(db, number)
+            try:
+                changed, took = await asyncio.wait_for(
+                    self.userbot.restore_caption(self.cfg.db_channel, number, caption_for=default_caption, marker=NOTE_MARKER), self.swap_wait
+                )
+            except asyncio.CancelledError:
+                raise
+            except MessageGone:
+                continue  # it is not there any more: nothing to clean up
+            except Exception as exc:  # noqa: BLE001 - one that cannot be cleaned does not stop the others
+                if isinstance(exc, asyncio.TimeoutError):
+                    why = f"the userbot did not finish within {int(self.swap_wait)} seconds"
+                elif isinstance(exc, UserbotError):
+                    why = str(exc)
+                else:
+                    log.exception("taking the English-dub note off message %s went wrong", number)
+                    why = f"{type(exc).__name__}: {exc}"
+                stale.append(number)
+                problems.append(f"⚠️ The English-dub note could not be taken off {_message_ref(number, url)}: {esc(clip(why, 250))}")
+            else:
+                if not changed:
+                    left.append((number, url))
+                elif took:
+                    lost.append((number, url))
+        if holder is None:
+            lines = ["📝 This episode has the English-dub note now."]
+        elif same_episode:
+            lines = ["📝 The English-dub note stays on this episode."]
+        else:
+            lines = [f"📝 The English-dub note moved here from {_holder_text(holder, ask, db)}."]
+        if left:
+            lines.append(f"ℹ️ {_message_refs(left)} had no English-dub note any more, so the caption was left as it is.")
+        if lost:
+            lines.append(_took_buttons_off(lost))
+        unsaved: List[str] = []
+        try:
+            await self.notes.put(channel, Holder(ask.season, episode, sorted({*done, *keep}, reverse=True), sorted(set(stale), reverse=True)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - the swap is done: only the next one may not find the file that has the note
+            log.exception("saving where the English-dub note is went wrong")
+            unsaved.append(f"⚠️ I could not save where the English-dub note is ({_why(exc)}): the next replacement may not find the file that has it.")
+        more = [f"⚠️ … and {len(problems) - 3} more message{'' if len(problems) == 4 else 's'} could not be cleaned up."] if len(problems) > 3 else []
+        return lines + problems[:3] + more + unsaved
 
     # ------------------------------------------------------- telling the subscribers
     async def _ask_notify(self, chat_id: int, shown: int, name: str, message: int, channel: int, kind: str) -> None:
