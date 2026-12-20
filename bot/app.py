@@ -333,10 +333,11 @@ class App:
             except Exception as exc:  # noqa: BLE001
                 log.warning("cannot access %s %s: %s (%s)", name, ref, exc, SEE_THE_CHAT)
 
-    async def _offer_upload(self, job: Any, target: int, sent: Any) -> None:
-        """The offer to upload a manually renamed file to the Database Channel (``DbFlow.offer``): guest admins are never asked."""
+    async def _offer_upload(self, job: Any, target: int, sent: Any, english: bool = False) -> None:
+        """The offer to upload a manually renamed file to the Database Channel (``DbFlow.offer``): guest admins are never asked.  ``english``: the
+        track report found English audio in the file, so its copy there gets the default caption (the file name in bold)."""
         if self.dbflow is not None and not self.is_guest(job.user_id):
-            await self.dbflow.offer(job, target, sent)
+            await self.dbflow.offer(job, target, sent, english=english)
 
     async def _after_manual(self, job: Any, target: int, sent: Any) -> None:
         """What follows a manually renamed file: a report on its tracks (not for guest admins), and after it the offer for the Database Channel.
@@ -347,23 +348,25 @@ class App:
             await self._offer_upload(job, target, sent)
 
     async def _report_then_offer(self, job: Any, target: int, sent: Any) -> None:
+        flags: Optional[Tuple[bool, bool, bool]] = None
         try:
-            await self._report_tracks(job, target, sent)
+            flags = await self._report_tracks(job, target, sent)
         except Exception:  # noqa: BLE001 - the report is a courtesy: the offer comes whatever happens to it
             log.exception("could not report the tracks of %s", job.new_name)
         try:
-            await self._offer_upload(job, target, sent)
+            await self._offer_upload(job, target, sent, english=bool(flags and flags[0]))
         except Exception:  # noqa: BLE001
             log.exception("could not offer the upload to the Database Channel")
 
-    async def _report_tracks(self, job: Any, target: int, sent: Any) -> None:
-        """Say whether the episode that was just sent has English audio, Japanese audio and English subtitles.  The rename has looked at the file
+    async def _report_tracks(self, job: Any, target: int, sent: Any) -> Optional[Tuple[bool, bool, bool]]:
+        """Say whether the episode that was just sent has English audio, Japanese audio and English subtitles (and return what was found: None
+        when the tracks could not be read).  The rename has looked at the file
         it sent already (``Result.tracks``), so nothing is downloaded again.  A file it never saw (a streamed one is never saved) is read from
         its chat: from its first part, or from the whole file when that gives nothing (an index at the end of an mp4).  A file whose tracks
         cannot be read is told so; it never gets a "No" for what is only unknown."""
         sent_id = getattr(sent, "id", None)
         if not isinstance(sent_id, int):
-            return
+            return None
         reply_to = sent_id if target == job.chat_id else job.msg_id
         status: List[Any] = []
 
@@ -390,10 +393,11 @@ class App:
         if status:
             try:
                 await self.client.edit_message(status[0], text, parse_mode="html")
-                return
+                return flags
             except Exception as exc:  # noqa: BLE001 - say it in a new message instead
                 log.warning("could not edit the track report: %s", exc)
         await self.client.send_message(job.chat_id, text, parse_mode="html", link_preview=False, reply_to=reply_to)
+        return flags
 
     async def shutdown(self) -> None:
         for task in list(self._tasks):
@@ -843,15 +847,16 @@ class App:
             return
         await self._plain_file(event)
 
-    async def _auto_rename(self, event: Any) -> None:
-        """Queue the file of ``event`` for the auto rename (no auto format: the defaults)."""
-        await self.enqueue(event, event.message, fmt=await self.db.get_auto_format(event.sender_id))
+    async def _auto_rename(self, event: Any, one_by_one: bool = False) -> None:
+        """Queue the file of ``event`` for the auto rename (no auto format: the defaults).  ``one_by_one``: see ``Job.one_by_one``."""
+        await self.enqueue(event, event.message, fmt=await self.db.get_auto_format(event.sender_id), one_by_one=one_by_one)
 
     async def _plain_file(self, event: Any) -> None:
         """A file nothing asked for.  Files that come together (a forwarded batch) are renamed with the auto format; a file that comes
         alone gets a menu of what to do with it.  Which of the two it is shows only after ``SINGLE_FILE_WAIT`` seconds without another
         file, so the first file of a possible batch waits for that long.  Nothing awaits between taking the waiting file and putting
-        this one in its place, so of several files that arrive together none is lost or taken twice."""
+        this one in its place, so of several files that arrive together none is lost or taken twice.  A file that comes while a single file the
+        user chose Autorename for is still queued or being renamed is queued the same way at once, with no menu (a picture keeps its own)."""
         wait = self.cfg.single_file_wait
         if wait <= 0:
             await self._auto_rename(event)
@@ -861,7 +866,8 @@ class App:
         held = self._lone.pop(uid, None)
         if held is not None:
             held[1].cancel()
-        if held is not None or self._batch_until.get(uid, 0.0) > now or getattr(event.message, "grouped_id", None):
+        following = not is_image(event.message) and any(job.one_by_one for job in self.queue.for_user(uid))
+        if held is not None or self._batch_until.get(uid, 0.0) > now or getattr(event.message, "grouped_id", None) or following:
             self._batch_until[uid] = now + wait  # a batch goes on while its files come less than ``wait`` seconds apart
             if held is not None:
                 try:
@@ -869,7 +875,7 @@ class App:
                 except Exception:  # noqa: BLE001 - this file has its own turn below, and the guard answers for that one
                     log.exception("Error queueing the first file of a batch:")
                     await self._tell_failed(held[0])
-            await self._auto_rename(event)
+            await (self._auto_rename(event, one_by_one=True) if following else self._auto_rename(event))
             return
         self._lone[uid] = (event, self._spawn(self._menu_when_alone(uid, event, wait)))
 
@@ -1122,7 +1128,7 @@ class App:
         finally:
             self._sorting.pop(uid, None)
 
-    async def enqueue(self, event: Any, msg: Any, fmt: Optional[Dict[str, Any]] = None) -> None:
+    async def enqueue(self, event: Any, msg: Any, fmt: Optional[Dict[str, Any]] = None, one_by_one: bool = False) -> None:
         """Queue ``msg`` for renaming (``_enqueue`` does it).  While the file is on its way in, the user's queue is not empty; and more
         files for the auto rename answer "Send more" to a question about sorting that is still open."""
         uid = event.sender_id
@@ -1130,7 +1136,7 @@ class App:
             self._sort_more(uid)
         self._intake[uid] = self._intake.get(uid, 0) + 1
         try:
-            await self._enqueue(event, msg, fmt)
+            await self._enqueue(event, msg, fmt, one_by_one)
         finally:
             self._intake[uid] -= 1
             if not self._intake[uid]:
@@ -1138,7 +1144,7 @@ class App:
                 if not self.queue.for_user(uid):  # nothing was queued (the file was refused, say), so no job will say the queue is empty
                     self._sort_arm(uid)
 
-    async def _enqueue(self, event: Any, msg: Any, fmt: Optional[Dict[str, Any]]) -> None:
+    async def _enqueue(self, event: Any, msg: Any, fmt: Optional[Dict[str, Any]], one_by_one: bool = False) -> None:
         uid = event.sender_id
         size = int(msg.file.size or 0) if msg.file is not None else 0
         if size > self.cfg.max_file_bytes:
@@ -1162,7 +1168,7 @@ class App:
             )
         job = Job(
             id=self.queue.new_id(), user_id=uid, chat_id=event.chat_id, msg_id=msg.id,
-            file_name=orig, size=size, new_name=new_name, fmt=fmt, notes=notes, order=event.id, sent_at=_sent_at(msg),
+            file_name=orig, size=size, new_name=new_name, fmt=fmt, notes=notes, order=event.id, sent_at=_sent_at(msg), one_by_one=one_by_one,
         )
         ahead = self.queue.running + self.queue.waiting
         where = "starting soon" if ahead == 0 else f"{ahead} ahead of it"
@@ -2586,7 +2592,7 @@ class App:
             else:
                 fmt = await self.db.get_auto_format(uid)
             await event.answer(f"Format: {clip(fmt['name'], 40)}" if fmt else "Autorename")
-            await self.enqueue(file_event, msg, fmt=fmt)
+            await self.enqueue(file_event, msg, fmt=fmt, one_by_one=action == "a")  # (the next single file follows an Autorename at once)
             await self._remove_message(event)  # the menu has done its job
             return
         await event.answer()

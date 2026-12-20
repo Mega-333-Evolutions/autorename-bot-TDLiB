@@ -10,10 +10,11 @@ import pytest
 from bot import panels
 from bot.app import FileEvent, Pending
 from bot.config import ConfigError, load_config
+from bot.queue import Job
 
 from .appkit import (
     ADMIN_CFG, EPISODE, EPISODE_NEW, OWNER, STRANGER, WAIT, autofmt, click, data_of, edit_auto, ensure_auto, env_for, file_message, jpeg,
-    queued, say, send, when_alone,
+    only_the_picture_menu, queued, say, send, when_alone,
 )
 from .conftest import needs_ffmpeg
 from .tgfakes import FakeMessage, button_rows
@@ -555,3 +556,131 @@ async def test_a_tool_button_that_is_tapped_twice_runs_once_and_can_be_used_agai
     await first
     await click(ctx, OWNER, "one:10:c")  # it is done: it can be asked again
     assert runs == [10, 10]
+
+
+# ---------------------------------------------------------------------------
+# a single file that comes while one chosen for Autorename is still queued or being renamed: no menu, it joins it
+# ---------------------------------------------------------------------------
+
+THIS_FILE = "What should I do with this file?"
+
+
+async def autorenamed(held, name="1147 - One Piece [Dual] 720p.mkv", mid=10):
+    """A single file is sent, gets its menu, and the user taps Autorename."""
+    await send(held, name, mid)
+    await when_alone(held)
+    await click(held, OWNER, f"one:{mid}:a", msg_id=77)
+
+
+def job_of(held, mid):
+    (job,) = [job for job in held.app.queue.jobs.values() if job.msg_id == mid]
+    return job
+
+
+async def test_a_single_file_that_comes_while_the_autorenamed_one_is_still_there_is_queued_at_once(held):
+    await edit_auto(held, template="One Piece - E{episode}")
+    auto = await autofmt(held)
+    await autorenamed(held)
+    assert queued(held) == [10] and job_of(held, 10).one_by_one
+    second = await send(held, "1148 - One Piece [Dual] 720p.mkv", 11)
+    assert held.app._lone == {} and queued(held) == [10, 11]  # at once: it does not wait to see whether more are coming, and gets no menu
+    (text, _buttons, _kw), = second.out
+    assert "Queued" in text and "Auto format: <b>Default</b>" in text
+    job = job_of(held, 11)
+    assert job.fmt["id"] == auto["id"] and job.new_name == "One Piece - E1148.mkv" and job.one_by_one and (job.user_id, job.chat_id) == (OWNER, OWNER)
+    third = await send(held, "1149 - One Piece [Dual] 720p.mkv", 12)  # and so does the next one
+    assert queued(held) == [10, 11, 12] and held.app._lone == {} and "Queued" in third.texts[0] and job_of(held, 12).one_by_one
+
+
+async def test_it_goes_on_while_any_of_those_files_is_left(held):
+    await autorenamed(held)
+    await send(held, "B.mkv", 11)
+    held.app.queue.jobs.pop(job_of(held, 10).id)  # the first is done, the second is not
+    await asyncio.sleep(WAIT * 3)
+    third = await send(held, "C.mkv", 12)
+    assert queued(held) == [11, 12] and held.app._lone == {} and "Queued" in third.texts[0]
+
+
+async def test_the_menu_is_back_when_they_are_all_done(held):
+    await autorenamed(held)
+    await send(held, "B.mkv", 11)
+    held.app.queue.jobs.clear()  # both are done
+    await asyncio.sleep(WAIT * 3)
+    again = await send(held, "C.mkv", 12)
+    assert OWNER in held.app._lone and queued(held) == [] and again.out == []  # it waits for a second file again
+    await when_alone(held)
+    assert THIS_FILE in again.texts[0] and queued(held) == []
+
+
+def test_a_job_is_no_part_of_it_unless_it_is_marked():
+    job = Job(id=1, user_id=OWNER, chat_id=OWNER, msg_id=10, file_name="a.mkv", size=1, new_name="a.mkv", fmt=None, status_msg=None)
+    assert job.one_by_one is False
+
+
+async def test_a_cancelled_autorename_ends_it(held):
+    await autorenamed(held)
+    assert held.app.queue.cancel(job_of(held, 10).id, OWNER)
+    ev = await send(held, "B.mkv", 11)
+    assert OWNER in held.app._lone and queued(held) == []
+    await when_alone(held)
+    assert THIS_FILE in ev.texts[0]
+
+
+async def test_a_manual_rename_does_not_start_it(held):
+    fmt = await held.db.create_format(OWNER, "Movies", template="{title} E{episode}", kind="manual")
+    await send(held, "A.mkv", 10)
+    await when_alone(held)
+    await click(held, OWNER, f"one:10:f:{fmt['id']}", msg_id=77)
+    assert queued(held) == [10] and not job_of(held, 10).one_by_one
+    ev = await send(held, "B.mkv", 11)  # the next file may want another format: it gets its menu
+    assert OWNER in held.app._lone and queued(held) == [10]
+    await when_alone(held)
+    assert THIS_FILE in ev.texts[0]
+
+
+async def test_files_that_come_together_do_not_start_it_either(held):
+    await send(held, "A.mkv", 10)
+    await send(held, "B.mkv", 11)  # a batch: renamed with the auto format, as always
+    assert queued(held) == [10, 11] and not any(job.one_by_one for job in held.app.queue.jobs.values())
+    await asyncio.sleep(WAIT * 3)
+    ev = await send(held, "C.mkv", 12)
+    assert OWNER in held.app._lone and queued(held) == [10, 11]
+    await when_alone(held)
+    assert THIS_FILE in ev.texts[0]
+
+
+async def test_a_picture_that_comes_during_it_still_gets_its_menu(held):
+    await autorenamed(held)
+    ev = await send(held, "poster.png", 11, size=300 * 1024, mime="image/png", video=False)
+    assert OWNER in held.app._lone and queued(held) == [10]
+    await when_alone(held)
+    assert only_the_picture_menu(ev)
+
+
+async def test_it_is_kept_for_each_user(held):
+    await autorenamed(held)
+    ev = await send(held, "B.mkv", 11, uid=ADMIN_CFG)
+    assert ADMIN_CFG in held.app._lone and queued(held) == [10]  # the file of another user is no part of it
+    await when_alone(held, ADMIN_CFG)
+    assert THIS_FILE in ev.texts[0]
+
+
+async def test_a_file_that_a_rename_session_waits_for_is_renamed_with_its_format(held):
+    await autorenamed(held)
+    fmt = await held.db.create_format(OWNER, "Movies", template="One Piece - E{episode}", kind="manual")
+    await click(held, OWNER, f"rn:p:{fmt['id']}")
+    await send(held, "1148 - One Piece [Dual] 720p.mkv", 11)
+    job = job_of(held, 11)
+    assert job.fmt["id"] == fmt["id"] and not job.one_by_one and queued(held) == [10, 11]
+
+
+async def test_what_else_is_in_the_queue_does_not_matter(held):
+    fmt = await held.db.create_format(OWNER, "Movies", template="{title} E{episode}", kind="manual")
+    await send(held, "A.mkv", 10)
+    await when_alone(held)
+    await click(held, OWNER, f"one:10:f:{fmt['id']}", msg_id=77)  # a manual rename first, then a file for Autorename
+    await autorenamed(held, "B.mkv", 11)
+    assert queued(held) == [10, 11] and not job_of(held, 10).one_by_one and job_of(held, 11).one_by_one
+    await asyncio.sleep(WAIT * 3)
+    third = await send(held, "C.mkv", 12)
+    assert queued(held) == [10, 11, 12] and held.app._lone == {} and "Queued" in third.texts[0] and job_of(held, 12).one_by_one

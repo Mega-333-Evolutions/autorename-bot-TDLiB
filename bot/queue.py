@@ -32,6 +32,7 @@ class Job:
     result: Any = None  # how the job went (a pipeline.Result), kept while it runs
     attempts: int = 0  # how often the runner gave the job back (state "queued") because Telegram was busy
     retry_at: float = 0.0  # a job given back is not started before this time (``time.time()``)
+    one_by_one: bool = False  # a single file chosen for Autorename (on its menu), or one that joined it: the next single file joins it, no menu
 
 
 Runner = Callable[[Job], Awaitable[None]]

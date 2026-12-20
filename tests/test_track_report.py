@@ -17,9 +17,9 @@ from bot.media import MediaError, MediaInfo, Stream, track_flags
 from bot.pipeline import Result
 from bot.queue import Job
 
-from .appkit import ADMIN_CFG, GUEST, OWNER, env_for
+from .appkit import ADMIN_CFG, GUEST, OWNER, click, env_for
 from .conftest import needs_ffmpeg, run
-from .tgfakes import FakeClient, FakeMessage, document_message, make_file
+from .tgfakes import FakeClient, FakeMessage, document_message, flat_buttons, make_file
 
 DB = -1002000000001  # the Database Channel
 COMM = -1003000000002  # the communication chat
@@ -457,6 +457,130 @@ async def test_a_message_without_an_id_is_left_alone(rep, tracks):
     await rep.app.renamer.on_delivered(episode_job(), OWNER, SimpleNamespace())
     await settle(rep)
     assert rep.client.sent == [] and tracks.calls == []
+
+
+# ---------------------------------------------------------------------------
+# English audio: the offer remembers it, and the file then goes to the Database Channel with its name in bold as its caption
+# ---------------------------------------------------------------------------
+
+FORMAT_CAPTION = "The caption of the manual format"
+BOLD_NAME = "<b>[S01E05] Tokyo Revengers [1080p]</b>"  # the default caption: the file name, without its extension, in bold
+
+
+def offer_buttons(rep):
+    """The labels and the data of the buttons of the offer."""
+    (_entity, _text, kw), = [message for message in rep.client.sent if is_offer(message[1])]
+    return flat_buttons(kw["buttons"])
+
+
+def offer_of(english):
+    tail = ":e" if english else ""
+    return [("✅ Yes", f"dbu:y:{OWNER}:{SENT}:{SHOW}{tail}"), ("❌ No", f"dbu:n:{OWNER}:{SENT}{tail}")]
+
+
+@pytest.mark.parametrize("streams, english", [
+    ([audio("eng"), audio("jpn"), sub("eng")], True),  # dual audio has English audio
+    ([audio("eng")], True),
+    ([audio("jpn"), audio("eng")], True),
+    ([audio("", "English [Dub]"), audio("jpn")], True),  # (named in its title)
+    ([audio("jpn"), sub("eng")], False),  # English subtitles are no English audio
+    ([audio("jpn")], False),
+    ([audio("jpn"), sub("spa"), sub("fre")], False),
+    ([], False),
+])
+async def test_the_offer_remembers_whether_the_report_found_english_audio(rep, tracks, streams, english):
+    tracks.info = info_of(*streams)
+    await deliver(rep)
+    assert offer_buttons(rep) == offer_of(english)
+
+
+@pytest.mark.parametrize("flags, english", [
+    ((True, False, False), True), ((True, True, True), True), ((True, False, True), True),
+    ((False, True, True), False), ((False, True, False), False), ((False, False, True), False), ((False, False, False), False),
+])
+async def test_the_english_audio_a_rename_saw_in_its_file_is_remembered_without_a_download(rep, tracks, flags, english):
+    await deliver(rep, result=looked(flags))
+    assert offer_buttons(rep) == offer_of(english) and tracks.calls == [] and rep.client.downloaded_to == []
+
+
+async def test_english_audio_found_in_the_chat_is_remembered_too(rep, tracks):
+    tracks.info = info_of(audio("eng"))
+    await deliver(rep)  # (the rename saw nothing: the file is read from its chat)
+    assert len(tracks.calls) == 1 and offer_buttons(rep) == offer_of(True)
+
+
+@pytest.mark.parametrize("edit_fails", [False, True])
+@pytest.mark.parametrize("streams, english", [([audio("eng")], True), ([audio("jpn"), sub("eng")], False)])
+async def test_the_audio_of_a_file_that_was_read_whole_is_remembered_whether_or_not_the_report_replaces_the_status(
+    rep, tracks, monkeypatch, streams, english, edit_fails
+):
+    monkeypatch.setattr(app_module, "TRACKS_PROBE_BYTES", 10)
+    tracks.answers = [MediaError("moov atom not found"), info_of(*streams)]
+
+    async def refuse(*args, **kwargs):
+        raise RuntimeError("the message is gone")
+
+    if edit_fails:
+        monkeypatch.setattr(rep.client, "edit_message", refuse)
+    await deliver(rep, "Show S01E05.mp4", data=b"\0" * 100)
+    assert any("needs the whole file" in text for text in texts(rep))
+    (_entity, _text, kw), = [message for message in rep.client.sent if is_offer(message[1])]
+    tail = ":e" if english else ""
+    assert flat_buttons(kw["buttons"]) == [
+        ("✅ Yes", f"dbu:y:{OWNER}:{SENT}:{SHOW}{tail}"), ("❌ No", f"dbu:n:{OWNER}:{SENT}{tail}")
+    ]
+
+
+@pytest.mark.parametrize("found", [MediaError("Invalid data found when processing input"), MediaInfo(streams=[])])
+async def test_a_file_whose_tracks_cannot_be_read_keeps_the_caption_of_its_format(rep, tracks, found):
+    tracks.info = found
+    await deliver(rep)
+    assert offer_buttons(rep) == offer_of(False)
+
+
+async def test_with_the_report_off_nothing_is_known_about_the_audio(make, tracks):
+    off = await make(TRACK_REPORT="off")
+    tracks.info = info_of(audio("eng"))
+    await deliver(off)
+    assert offer_buttons(off) == offer_of(False) and tracks.calls == []
+
+
+async def test_a_report_that_goes_wrong_leaves_the_caption_of_the_format(rep, tracks, monkeypatch):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("something unexpected")
+
+    monkeypatch.setattr(rep.app, "_report_tracks", broken)
+    tracks.info = info_of(audio("eng"))
+    await deliver(rep)
+    assert offer_buttons(rep) == offer_of(False)
+
+
+async def uploaded(rep, data):
+    """The user answers the offer with the Yes it has, and the copy in the Database Channel is made."""
+    rep.client.messages[SENT] = document_message(NAME, 10, mid=SENT, caption=FORMAT_CAPTION)
+    await click(rep, OWNER, data, msg_id=77)
+    for _ in range(300):
+        if any(entity == COMM for entity, _text, _kw in rep.client.sent):  # the channel post bot is told: the copy is made
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("nothing was told to the communication chat")
+
+
+async def test_yes_uploads_a_file_with_english_audio_with_its_name_in_bold(rep, tracks):
+    tracks.info = info_of(audio("eng"), audio("jpn"))
+    await deliver(rep)
+    await uploaded(rep, offer_buttons(rep)[0][1])
+    assert rep.client.forwarded == []  # (a forward would keep the caption of the format)
+    (entity, file, kw), = rep.client.files
+    assert entity == DB and file is rep.client.messages[SENT] and kw == {"caption": BOLD_NAME, "parse_mode": "html"}
+    assert rep.client.downloads == []  # the file is sent again by its id, not uploaded
+
+
+async def test_yes_uploads_any_other_file_with_the_caption_of_its_format(rep, tracks):
+    tracks.info = info_of(audio("jpn"), sub("eng"))
+    await deliver(rep)
+    await uploaded(rep, offer_buttons(rep)[0][1])
+    assert rep.client.forwarded == [(DB, SENT, OWNER, {"drop_author": True})] and rep.client.files == []
 
 
 # ---------------------------------------------------------------------------

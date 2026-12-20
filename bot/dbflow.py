@@ -58,6 +58,10 @@ the post that has it, or ``Found: no``.
     (``dubnote``); the file that had the note until now gets its default caption back, so the note is on the newest replaced episode only (an
     older episode gets the default caption and the note stays where it is).  Where the note is, is kept for each channel in the database.  With no
     such file the usual upload offer comes, with a line that says why the post is not asked about.
+13. When the track report of a manually renamed file found English audio (``DbFlow.offer(..., english=True)``), the copy that this bot makes in
+    the Database Channel - the upload (Yes) and the one that only gets the Share URL - has the default caption, the file name in bold, in place
+    of the caption of the manual format (the data of those buttons ends with ``:e`` to remember it).  A file without English audio, or whose
+    tracks could not be read, keeps the caption of its format.
 Guest admins are never asked anything (see ``App._offer_upload``).
 
 Nothing about a running upload or deletion is stored: the buttons carry what is needed, and a restart in the middle just leaves
@@ -90,7 +94,9 @@ PREFIX = "dbu"  # callback data: dbu:y:<chat>:<message>:<channel or 0> (Yes), db
 #                 dbu:m:<chat>:<message>:<file of the Database Channel>[:<channel>:<post>] (Yes, swap that file for the episode, with the userbot);
 #                 dbu:w:<chat>:<message>:<file of the Database Channel>:<channel> (the same, for an episode in a post of a range: with the English-dub note);
 #                 dbu:q:<y|n>:<file of the Database Channel>:<channel>:<l|s> (Notify the channel's subscribers? Yes / No; l: the link was
-#                 replaced, s: the file was swapped)
+#                 replaced, s: the file was swapped);
+#                 the data of y, n and l ends with :e for a file with English audio (its copy gets the default caption)
+ENGLISH = "e"
 ACK_WAIT = 60.0  # seconds the channel post bot has to say "message received" before it counts as down
 RESULT_WAIT = 900.0  # ... and then to say whether the post was published (it waits at least 10 s for the Share URL button)
 DELETE_WAIT = 300.0  # ... or whether the post was deleted (it may be busy making another post first)
@@ -766,8 +772,9 @@ class DbFlow:
         self._tasks: Set["asyncio.Future[Any]"] = set()
 
     # ------------------------------------------------------------------ the offer
-    async def offer(self, job: Any, target: int, sent: Any) -> None:
-        """Ask whether the episode that was just sent (``sent``, in ``target``) goes to the Database Channel too."""
+    async def offer(self, job: Any, target: int, sent: Any, english: bool = False) -> None:
+        """Ask whether the episode that was just sent (``sent``, in ``target``) goes to the Database Channel too.  ``english``: its track report
+        found English audio, so its copy there gets the default caption (the file name in bold) and not the caption of its format."""
         sent_id = getattr(sent, "id", None)
         if not isinstance(sent_id, int):
             return  # nothing to point at
@@ -782,24 +789,27 @@ class DbFlow:
             )
         shown = _id_of(waiting)
         if (ask is not None or looks) and shown is not None:
-            self._spawn(self._check(job.chat_id, shown, job.new_name, target, sent_id, ask, channel))
+            self._spawn(self._check(job.chat_id, shown, job.new_name, target, sent_id, ask, channel, english))
             return
-        text, rows = self._offer(job.new_name, target, sent_id, channel)
+        text, rows = self._offer(job.new_name, target, sent_id, channel, english=english)
         await self.client.send_message(
             job.chat_id, text, buttons=panels.to_buttons(rows), parse_mode="html", link_preview=False, reply_to=reply_to
         )
 
     @staticmethod
-    def _offer(name: str, target: int, sent_id: int, channel: Optional[int], extra: str = "") -> Tuple[str, list]:
-        """The question "Upload this episode to the Database Channel?" and its buttons."""
-        rows = [[("✅ Yes", f"{PREFIX}:y:{target}:{sent_id}:{channel or 0}"), ("❌ No", f"{PREFIX}:n:{target}:{sent_id}")]]
+    def _offer(name: str, target: int, sent_id: int, channel: Optional[int], extra: str = "", english: bool = False) -> Tuple[str, list]:
+        """The question "Upload this episode to the Database Channel?" and its buttons (``english``: they remember the English audio)."""
+        tail = f":{ENGLISH}" if english else ""
+        rows = [[("✅ Yes", f"{PREFIX}:y:{target}:{sent_id}:{channel or 0}{tail}"), ("❌ No", f"{PREFIX}:n:{target}:{sent_id}{tail}")]]
         return offer_text(name, episode_of(name), channel, extra), rows
 
     # ------------------------------------------------------------ is it posted already?
     def _userbot_on(self) -> bool:
         return self.userbot is not None and bool(self.userbot.enabled)
 
-    async def _check(self, chat_id: int, msg_id: int, name: str, target: int, sent_id: int, ask: Optional[Ask], channel: Optional[int]) -> None:
+    async def _check(
+        self, chat_id: int, msg_id: int, name: str, target: int, sent_id: int, ask: Optional[Ask], channel: Optional[int], english: bool = False
+    ) -> None:
         """Turn the "Checking…" message into the question that fits.  First the channel post bot is asked whether the episode is posted already
         (``ask``: there is nothing to ask for a format without a Channel or a file without a title and an episode), then the userbot whether this
         very file is in the Database Channel, whatever the first answer was.  A post that has the episode: "replace it?" (the swap when the file is
@@ -831,7 +841,7 @@ class DbFlow:
             else:
                 yes = f"{PREFIX}:r:{target}:{sent_id}:{ask.channel}:{found.post}"
             if len(yes.encode()) <= CALLBACK_MAX:
-                no = f"{PREFIX}:n:{target}:{sent_id}"  # the same No as the upload offer has: it asks about the Share URL
+                no = f"{PREFIX}:n:{target}:{sent_id}" + (f":{ENGLISH}" if english else "")  # the same No as the upload offer has: it asks about the Share URL
                 db = self.cfg.db_channel or 0
                 question = range_question_text if ranged else replace_question_text
                 text = question(
@@ -842,7 +852,7 @@ class DbFlow:
                 return
             extra = "ℹ️ It is posted already, but its data does not fit a button, so it cannot be replaced from here."
             why = ""
-        text, rows = self._offer(name, target, sent_id, channel, "\n".join(line for line in (extra, why) if line))
+        text, rows = self._offer(name, target, sent_id, channel, "\n".join(line for line in (extra, why) if line), english)
         await self._show(chat_id, msg_id, text, rows)
 
     async def _same_file(self, name: str, posted: bool = True) -> Tuple[List[int], str]:
@@ -900,12 +910,15 @@ class DbFlow:
         return None, f"⚠️ I could not check whether this episode is already uploaded: {esc(clip(why, 400))}"
 
     async def on_callback(self, event: Any, parts: list) -> None:
+        english = len(parts) > 3 and parts[1] in ("y", "n", "l") and parts[-1] == ENGLISH  # the upload of a file with English audio
+        if english:
+            parts = parts[:-1]
         action = parts[1] if len(parts) > 1 else ""
         if action in ("d", "dy", "dn", "x"):
             await self._on_delete(event, parts)
             return
         if action in ("l", "g", "z") or (action == "n" and len(parts) == 4):
-            await self._on_link(event, parts)
+            await self._on_link(event, parts, english)
             return
         if action in ("r", "rr"):
             await self._on_replace(event, parts)
@@ -941,10 +954,10 @@ class DbFlow:
         except BaseException:
             self._busy.discard(key)
             raise
-        self._spawn(self._run(key, source_chat, source_id, channel or None))
+        self._spawn(self._run(key, source_chat, source_id, channel or None, english))
 
     # --------------------------------------------------------------- the upload
-    async def _run(self, key: Tuple[int, int], source_chat: int, source_id: int, channel: Optional[int]) -> None:
+    async def _run(self, key: Tuple[int, int], source_chat: int, source_id: int, channel: Optional[int], english: bool = False) -> None:
         chat_id, msg_id = key
         flow: Optional[Flow] = None
         name = ""
@@ -960,12 +973,13 @@ class DbFlow:
 
             # ---- 1. the Database Channel
             try:
-                copy = await self._copy(msg, source_chat)
+                copy = await self._copy(msg, source_chat, default_caption(name) if english and name else None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not upload %s to the Database Channel: %s: %s", name, type(exc).__name__, exc)
-                retry = [[("🔁 Try again", f"{PREFIX}:y:{source_chat}:{source_id}:{channel or 0}"), ("✖ Close", "x:close")]]
+                tail = f":{ENGLISH}" if english else ""
+                retry = [[("🔁 Try again", f"{PREFIX}:y:{source_chat}:{source_id}:{channel or 0}{tail}"), ("✖ Close", "x:close")]]
                 await self._show(
                     chat_id, msg_id,
                     f"❌ <b>The upload to the Database Channel failed</b>\n{_name(name)}\n{_why(exc)}\n"
@@ -1030,9 +1044,12 @@ class DbFlow:
             if flow is not None:
                 self.flows.pop(flow.ref, None)
 
-    async def _copy(self, msg: Any, source_chat: int) -> Any:
+    async def _copy(self, msg: Any, source_chat: int, caption: Optional[str] = None) -> Any:
         """The episode in the Database Channel, copied on Telegram's side: forwarded without the author, so nothing is downloaded or
-        uploaded.  When Telegram refuses that (a chat that forbids forwarding), the same file is sent again by its id, which is as quick."""
+        uploaded.  ``caption`` (html): the copy gets that one and not the caption the episode has (Telegram makes it as a copy with the new
+        caption, which is as quick).  When Telegram refuses the forward (a chat that forbids forwarding), the file is sent again by its id."""
+        if caption is not None:
+            return await self.client.send_file(self.cfg.db_channel, msg, caption=caption, parse_mode="html")
         try:
             return await self.client.forward_messages(self.cfg.db_channel, msg.id, from_peer=source_chat, drop_author=True)
         except asyncio.CancelledError:
@@ -1558,7 +1575,7 @@ class DbFlow:
                 self.flows.pop(flow.ref, None)
 
     # ------------------------------------------------------- only the Share URL
-    async def _on_link(self, event: Any, parts: list) -> None:
+    async def _on_link(self, event: Any, parts: list, english: bool = False) -> None:
         """No to the upload offer asks about the link only (``n``); Yes (``l``) uploads and returns it; ``g`` looks for it again."""
         action = parts[1]
         if action == "z":
@@ -1576,7 +1593,7 @@ class DbFlow:
             return
         if action == "n":
             await event.answer()
-            yes = [[("✅ Yes", f"{PREFIX}:l:{numbers[0]}:{numbers[1]}"), ("❌ No", f"{PREFIX}:z")]]
+            yes = [[("✅ Yes", f"{PREFIX}:l:{numbers[0]}:{numbers[1]}" + (f":{ENGLISH}" if english else "")), ("❌ No", f"{PREFIX}:z")]]
             await event.edit(link_question_text(), buttons=panels.to_buttons(yes), parse_mode="html", link_preview=False)
             return
         key = (event.chat_id, event.message_id)
@@ -1593,9 +1610,9 @@ class DbFlow:
         except BaseException:
             self._busy.discard(key)
             raise
-        self._spawn(self._run_link(key, *numbers) if action == "l" else self._run_url(key, numbers[0]))
+        self._spawn(self._run_link(key, *numbers, english=english) if action == "l" else self._run_url(key, numbers[0]))
 
-    async def _run_link(self, key: Tuple[int, int], source_chat: int, source_id: int) -> None:
+    async def _run_link(self, key: Tuple[int, int], source_chat: int, source_id: int, english: bool = False) -> None:
         chat_id, msg_id = key
         name = ""
         try:
@@ -1605,12 +1622,12 @@ class DbFlow:
                 return
             name = getattr(msg.file, "name", None) or ""
             try:
-                copy = await self._copy(msg, source_chat)
+                copy = await self._copy(msg, source_chat, default_caption(name) if english and name else None)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not upload %s to the Database Channel: %s: %s", name, type(exc).__name__, exc)
-                retry = [[("🔁 Try again", f"{PREFIX}:l:{source_chat}:{source_id}"), ("✖ Close", "x:close")]]
+                retry = [[("🔁 Try again", f"{PREFIX}:l:{source_chat}:{source_id}" + (f":{ENGLISH}" if english else "")), ("✖ Close", "x:close")]]
                 await self._show(
                     chat_id, msg_id,
                     f"❌ <b>The upload to the Database Channel failed</b>\n{_name(name)}\n{_why(exc)}\n"
